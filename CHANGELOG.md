@@ -4,6 +4,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.1.15
+
+### Added
+
+- `PostgresUnitOfWork.commitWith(PgBatchQuery)`: ends the unit of work with its last statement and the `COMMIT` in
+  ONE network round-trip, returning the statement's result set. Both go in one batch under a single Sync, so a
+  failing statement makes the server skip the `COMMIT`: its `QueryFailedException` propagates and the transaction
+  is rolled back. A failing `COMMIT` (a deferred constraint, a serialization failure) raises the new
+  `PostgresCommitFailedException`, with the server's error as `cause`. The unit is closed and the connection
+  returned on every exit; there is no second `COMMIT`. Works with the statement cache and with
+  `sessionResetQuery: null`. With a native library older than ABI MINOR 8 the two statements run in series, with
+  the same results and exceptions. No native or ABI change.
+- `PostgresCommitWith`: the capability as an interface of its own, so fakes and wrappers of `UnitOfWork` keep
+  compiling; code that takes any unit of work checks for it and otherwise runs `execute` then `commit`.
+- `ConnectionLostException` is exported by `package:slingshot_postgres`: `commit`, `rollback` and `commitWith` throw
+  it, and catching it no longer needs an import of `package:slingshot`. It is the core's own type, so importing both
+  packages does not conflict.
+
 ## 0.1.14
 
 ### Added

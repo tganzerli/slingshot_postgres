@@ -29,6 +29,7 @@ the HTTP results come from the M4 only.
 - **Native pool, async API:** `PostgresConnectionPool` with acquire timeout, graceful `close()` and optional
   contention metrics for your dashboards.
 - **Transactions your way:** `withTransaction`, libpq pipeline mode for bulk writes (`withPipelinedTransaction`),
+  `PostgresUnitOfWork.commitWith` to send the last statement and the `COMMIT` in one round-trip (rows back),
   per-transaction diagnostics, and the `UnitOfWork`/`Repository` contract of
   [`slingshot`](https://pub.dev/packages/slingshot).
 - **Zero-copy reads:** result rows are decoded in place from the native result, in text or binary format, with

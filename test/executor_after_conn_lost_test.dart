@@ -13,7 +13,6 @@ library;
 
 import 'dart:ffi' as ffi;
 
-import 'package:slingshot/slingshot.dart';
 import 'package:slingshot_postgres/slingshot_postgres.dart';
 import 'package:slingshot_postgres/src/bindings/postgres_binding.dart';
 import 'package:slingshot_postgres/src/native/postgres_lib_loader.dart';

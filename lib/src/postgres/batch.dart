@@ -1,6 +1,8 @@
 /// Several Extended statements in one round-trip (ABI MINOR 8).
 library;
 
+import 'package:slingshot/slingshot.dart' show QueryFailedException;
+
 import '../decoder/postgres_result_row.dart';
 import 'param.dart';
 
@@ -39,4 +41,51 @@ abstract interface class PostgresBatchExecutor {
   /// the connection's statement cache. An empty list returns an empty list.
   Future<List<PostgresResultSet>> executeBatch(List<PgBatchQuery> queries,
       {bool binaryResult = false});
+}
+
+/// Capability: end a unit of work with its last statement and the `COMMIT`
+/// in one network round-trip, getting the statement's rows back.
+///
+/// Implemented by `PostgresUnitOfWork`. A separate interface, not a member
+/// of `UnitOfWork`, so fakes and wrappers of `UnitOfWork` keep compiling
+/// (the same pattern as [PostgresBatchExecutor]); code that takes any unit
+/// of work checks for it and otherwise runs `execute` and then `commit`.
+abstract interface class PostgresCommitWith {
+  /// Sends [last] and `COMMIT` together and returns the result set of
+  /// [last], which the caller releases. The unit of work is closed on every
+  /// exit and its connection goes back to the pool:
+  ///
+  /// - [last] fails: the transaction is rolled back and its
+  ///   `QueryFailedException` propagates. The `COMMIT` never ran: both go
+  ///   under a single Sync, so the server skips it.
+  /// - `COMMIT` fails (a deferred constraint, a serialization failure):
+  ///   [PostgresCommitFailedException]. Nothing was committed.
+  /// - the batch does not complete after it was sent (a timeout, a lost
+  ///   connection, a missing result): the same exceptions, and the same
+  ///   uncertainty about the outcome, as `commit`; the `COMMIT` may or may
+  ///   not have run. Unlike `commit`, a best-effort `ROLLBACK` is attempted
+  ///   on a connection that is still up (harmless if the `COMMIT` ran: the
+  ///   server answers that no transaction is in progress).
+  ///
+  /// One round-trip needs the native library at ABI MINOR 8 or later; with
+  /// an older one the two statements run in series, with the same results.
+  Future<PostgresResultSet> commitWith(PgBatchQuery last,
+      {bool binaryResult = false});
+}
+
+/// The `COMMIT` sent by [PostgresCommitWith.commitWith] failed. The server
+/// ended the transaction without committing it, and the unit of work is
+/// closed.
+final class PostgresCommitFailedException implements Exception {
+  /// Wraps the server's error for the `COMMIT`.
+  const PostgresCommitFailedException(this.cause, this.causeStackTrace);
+
+  /// The error of the `COMMIT`, with the server message and SQLSTATE.
+  final QueryFailedException cause;
+
+  /// Stack trace of [cause].
+  final StackTrace causeStackTrace;
+
+  @override
+  String toString() => 'PostgresCommitFailedException(${cause.serverMessage})';
 }

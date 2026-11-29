@@ -9,7 +9,9 @@
 library;
 
 import 'package:slingshot/slingshot.dart';
+import '../decoder/postgres_result_row.dart';
 import '../pool/postgres_connection_pool.dart';
+import 'batch.dart';
 import 'postgres_query_executor.dart';
 
 /// Postgres-backed [UnitOfWork] over a [PostgresConnectionPool].
@@ -34,7 +36,8 @@ import 'postgres_query_executor.dart';
 ///   await uow.close();
 /// }
 /// ```
-class PostgresUnitOfWork implements UnitOfWork<PostgresQueryExecutorContract> {
+class PostgresUnitOfWork
+    implements UnitOfWork<PostgresQueryExecutorContract>, PostgresCommitWith {
   final PostgresConnectionPool _pool;
 
   PooledConnection? _leased;
@@ -99,6 +102,38 @@ class PostgresUnitOfWork implements UnitOfWork<PostgresQueryExecutorContract> {
     } finally {
       await _releaseConnection();
     }
+  }
+
+  /// Sends [last] and `COMMIT` in one round-trip and ends the unit of
+  /// work. See [PostgresCommitWith.commitWith] for the failure contract.
+  @override
+  Future<PostgresResultSet> commitWith(PgBatchQuery last,
+      {bool binaryResult = false}) async {
+    if (!_active) {
+      throw TransactionStateError(
+          'No active transaction; commitWith() without begin().');
+    }
+    if (_executor!.connectionLost) {
+      // Same rule as commit(): never report a commit that cannot have
+      // happened.
+      await _releaseConnection();
+      throw const ConnectionLostException(sql: 'COMMIT');
+    }
+    final PostgresResultSet rs;
+    try {
+      rs = await _executor!.executeThenCommit(last, binaryResult: binaryResult);
+    } on PostgresCommitFailedException {
+      // The server already ended the transaction; nothing to roll back.
+      await _releaseConnection();
+      rethrow;
+    } catch (_) {
+      // The statement failed (the COMMIT was skipped) or the batch did not
+      // complete: best-effort ROLLBACK, then the connection goes back.
+      await close();
+      rethrow;
+    }
+    await _releaseConnection();
+    return rs;
   }
 
   @override

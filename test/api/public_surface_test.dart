@@ -1,7 +1,7 @@
 /// Smoke test for the public API surface.
 ///
 /// Imports ONLY the package barrel, NOT any `src/` path. Confirms that
-/// each of the 25 symbols catalogued for the public API
+/// each of the 28 symbols catalogued for the public API
 /// resolves at
 /// compile time and that the 4 removed cross-isolate message types
 /// (`QueryError`/`QueryRequest`/`QueryResult`/`WorkerResponse`) are NOT
@@ -18,7 +18,7 @@ import 'package:slingshot_postgres/slingshot_postgres.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('barrel exposes 25 stable/deprecated/experimental symbols', () {
+  test('barrel exposes 28 stable/deprecated/experimental symbols', () {
     // Pool primitives (5)
     expect(PoolAcquireStats, isA<Type>());
     expect(PoolConfig, isA<Type>());
@@ -32,9 +32,10 @@ void main() {
     expect(PostgresType, isA<Type>());
     expect(PostgresOid, isA<Type>());
 
-    // Domain interfaces + errors (6)
+    // Domain interfaces + errors (7)
     expect(Repository, isA<Type>());
     expect(PostgresQueryExecutorContract, isA<Type>());
+    expect(ConnectionLostException, isA<Type>());
     expect(QueryFailedException, isA<Type>());
     expect(QueryTimeoutException, isA<Type>());
     expect(TransactionStateError, isA<Type>());
@@ -43,6 +44,10 @@ void main() {
     // Concrete impls (2)
     expect(PostgresUnitOfWork, isA<Type>());
     expect(PostgresRepository, isA<Type>());
+
+    // Last statement + COMMIT in one round-trip, 0.1.15 (2)
+    expect(PostgresCommitWith, isA<Type>());
+    expect(PostgresCommitFailedException, isA<Type>());
 
     // Transactional helpers — stable (2)
     expect(withTransaction, isA<Function>());

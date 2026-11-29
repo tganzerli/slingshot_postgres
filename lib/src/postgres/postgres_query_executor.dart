@@ -169,6 +169,18 @@ class PostgresQueryExecutor
   @visibleForTesting
   static bool debugForceSequentialBatch = false;
 
+  /// Number of native submits awaited by every executor of this isolate:
+  /// one per network round-trip the driver starts. Tests only: they reset
+  /// it and read the difference, to prove how many round-trips an
+  /// operation costs (`commitWith` costs one).
+  @visibleForTesting
+  static int debugNativeSubmits = 0;
+
+  static Future<int> _awaitNative(ReceivePort port) {
+    debugNativeSubmits++;
+    return port.first.then((code) => code as int);
+  }
+
   /// ABI MINOR 7: whether the Extended path runs its statements through
   /// the connection's cache of prepared statements
   /// (`pool_submit_query_cached`). Set from
@@ -333,7 +345,7 @@ class PostgresQueryExecutor
         throw QueryFailedException(
             sql, 'libpq refused to send query (fused prefix)');
       }
-      portCode = await port.first as int;
+      portCode = await _awaitNative(port);
     } finally {
       for (final p in allocated) {
         malloc.free(p);
@@ -413,7 +425,7 @@ class PostgresQueryExecutor
         submitUs = sw.elapsedMicroseconds;
         sw.reset();
       }
-      portCode = await port.first as int;
+      portCode = await _awaitNative(port);
       if (sw != null) {
         waitUs = sw.elapsedMicroseconds;
         sw.reset();
@@ -555,7 +567,7 @@ class PostgresQueryExecutor
         submitUs = sw.elapsedMicroseconds;
         sw.reset();
       }
-      portCode = await port.first as int;
+      portCode = await _awaitNative(port);
       if (sw != null) {
         waitUs = sw.elapsedMicroseconds;
         sw.reset();
@@ -696,15 +708,58 @@ class PostgresQueryExecutor
   @override
   Future<List<PostgresResultSet>> executeBatch(List<PgBatchQuery> queries,
       {bool binaryResult = false}) async {
+    try {
+      return await _runBatch(queries, binaryResult);
+    } on _BatchItemFailed catch (f) {
+      Error.throwWithStackTrace(f.error, f.stackTrace);
+    }
+  }
+
+  /// Runs [last] and a `COMMIT` as one batch (one round-trip with ABI
+  /// MINOR 8, `execute` + `COMMIT` in series otherwise) and returns the
+  /// result set of [last]. The batch goes under a single Sync, so a failing
+  /// [last] makes the server skip the `COMMIT` and leaves the transaction
+  /// aborted: its [QueryFailedException] propagates as is. A failing
+  /// `COMMIT` is raised as [PostgresCommitFailedException]. Used by
+  /// `PostgresUnitOfWork.commitWith`, which owns the transaction state.
+  @internal
+  Future<PostgresResultSet> executeThenCommit(PgBatchQuery last,
+      {bool binaryResult = false}) async {
+    final List<PostgresResultSet> sets;
+    try {
+      sets =
+          await _runBatch([last, const PgBatchQuery('COMMIT')], binaryResult);
+    } on _BatchItemFailed catch (f) {
+      if (f.index == 1) {
+        throw PostgresCommitFailedException(f.error, f.stackTrace);
+      }
+      Error.throwWithStackTrace(f.error, f.stackTrace);
+    }
+    sets[1].release();
+    return sets[0];
+  }
+
+  /// Body of [executeBatch]. A server error on item `i` is raised as
+  /// [_BatchItemFailed] carrying `i`, so callers that need to know which
+  /// statement failed do not have to compare SQL text.
+  Future<List<PostgresResultSet>> _runBatch(
+      List<PgBatchQuery> queries, bool binaryResult) async {
     _refuseIfLost();
     final submit = debugForceSequentialBatch ? null : _binding.poolSubmitBatch;
     if (submit == null) {
       final out = <PostgresResultSet>[];
+      var i = 0;
       try {
-        for (final q in queries) {
+        for (; i < queries.length; i++) {
+          final q = queries[i];
           out.add(await execute(q.sql,
               params: q.params, binaryResult: binaryResult));
         }
+      } on QueryFailedException catch (error, stackTrace) {
+        for (final rs in out) {
+          rs.release();
+        }
+        throw _BatchItemFailed(i, error, stackTrace);
       } catch (_) {
         for (final rs in out) {
           rs.release();
@@ -792,7 +847,7 @@ class PostgresQueryExecutor
         throw QueryFailedException(
             queries.first.sql, 'libpq refused to send query (batch)');
       }
-      portCode = await port.first as int;
+      portCode = await _awaitNative(port);
     } finally {
       // The C side dup-copied everything before the submit returned.
       for (final p in allocated) {
@@ -816,7 +871,7 @@ class PostgresQueryExecutor
         !_consumePrefixResults(reset: reset, begin: begin)) {
       await _recoverFailedReset();
       _pendingBegin = begin;
-      return executeBatch(queries, binaryResult: binaryResult);
+      return _runBatch(queries, binaryResult);
     }
 
     final out = <PostgresResultSet>[];
@@ -835,8 +890,11 @@ class PostgresQueryExecutor
         for (final rs in out) {
           rs.release();
         }
-        throw QueryFailedException(
-            queries[i].sql, msg.isEmpty ? 'query failed' : msg);
+        throw _BatchItemFailed(
+            i,
+            QueryFailedException(
+                queries[i].sql, msg.isEmpty ? 'query failed' : msg),
+            StackTrace.current);
       }
       out.add(PostgresResultSet.fromResult(_binding, r, binary: binaryResult));
     }
@@ -923,7 +981,7 @@ class PostgresQueryExecutor
         throw QueryFailedException(reads.first,
             'multi-read dispatch failed (slot busy or libpq error)');
       }
-      portCode = await port.first as int;
+      portCode = await _awaitNative(port);
     } finally {
       for (final p in allocated) {
         malloc.free(p);
@@ -1023,7 +1081,7 @@ class PostgresQueryExecutor
       if (status != 1) {
         throw QueryFailedException(queries.first, 'pipeline dispatch failed');
       }
-      portCode = await port.first as int;
+      portCode = await _awaitNative(port);
     } finally {
       for (final p in allocated) {
         malloc.free(p);
@@ -1035,4 +1093,14 @@ class PostgresQueryExecutor
         'pipeline aborted (dispatch error or shutdown)');
     // Watcher already drained N+1 PGresults; nothing for caller to do.
   }
+}
+
+/// A server error on item [index] of a batch. Internal to this library:
+/// [PostgresQueryExecutor.executeBatch] unwraps it.
+final class _BatchItemFailed implements Exception {
+  _BatchItemFailed(this.index, this.error, this.stackTrace);
+
+  final int index;
+  final QueryFailedException error;
+  final StackTrace stackTrace;
 }
