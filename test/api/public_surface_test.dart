@@ -49,6 +49,11 @@ void main() {
     expect(PostgresCommitWith, isA<Type>());
     expect(PostgresCommitFailedException, isA<Type>());
 
+    // Failed statement index and leading statements before the COMMIT,
+    // 0.1.16 (2)
+    expect(PgBatchQueryFailedException, isA<Type>());
+    expect(PostgresCommitWithLeading, isA<Type>());
+
     // Transactional helpers — stable (2)
     expect(withTransaction, isA<Function>());
     expect(withTransactionOn, isA<Function>());

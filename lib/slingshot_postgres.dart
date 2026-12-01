@@ -79,8 +79,10 @@ export 'src/postgres/postgres_query_executor.dart'
 export 'src/postgres/batch.dart'
     show
         PgBatchQuery,
+        PgBatchQueryFailedException,
         PostgresBatchExecutor,
         PostgresCommitWith,
+        PostgresCommitWithLeading,
         PostgresCommitFailedException;
 export 'src/postgres/postgres_unit_of_work.dart' show PostgresUnitOfWork;
 export 'src/postgres/postgres_repository.dart' show PostgresRepository;

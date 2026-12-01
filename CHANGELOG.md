@@ -4,6 +4,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.1.16
+
+### Added
+
+- `PostgresUnitOfWork.commitWithLeading(leading, last)`: ends the unit of work with some statements, then its last
+  statement, then the `COMMIT`, in ONE network round-trip, returning the result set of the last statement. Same
+  contract as `commitWith`, which is this with no leading statements. New capability interface
+  `PostgresCommitWithLeading`, implemented by `PostgresUnitOfWork`; fakes and wrappers of `UnitOfWork` keep
+  compiling.
+- `PgBatchQueryFailedException`: a statement of a batch failed, with its `index` in the list. Thrown by
+  `executeBatch`, `commitWith` and `commitWithLeading` when the server rejects a statement (a batch that could not
+  be sent, or came back short, stays a plain `QueryFailedException`). It extends `QueryFailedException`,
+  so code that catches `QueryFailedException` is unaffected; a caller that sends a setup statement ahead of its own
+  can now tell which one failed without comparing SQL.
+
+No change to the native library or its ABI.
+
 ## 0.1.15
 
 ### Added

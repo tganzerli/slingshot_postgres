@@ -270,6 +270,98 @@ void _cases(PostgresBinding b,
     expect(await nextBorrowIsClean(), isTrue);
   });
 
+  test('commitWithLeading: leading statements ride the same batch', () async {
+    if (skipped()) return;
+    final uow = PostgresUnitOfWork(pool);
+    await uow.begin();
+    final before = PostgresQueryExecutor.debugNativeSubmits;
+    final rs = await uow.commitWithLeading(
+        [insert(1, 'a', 1), insert(2, 'b', 2)],
+        insert(3, 'c', 3, returning: true));
+    final cost = PostgresQueryExecutor.debugNativeSubmits - before;
+    try {
+      expect(rs.rowCount, 1);
+      expect(rs.row(0).getString('v'), 'c');
+    } finally {
+      rs.release();
+    }
+    expect(uow.isActive, isFalse);
+    // BEGIN + 2 leading + last + COMMIT: one round-trip batched; in series
+    // the deferred BEGIN rides the first statement, so four. Plus the
+    // release reset when it is on.
+    expect(cost, (sequential ? 4 : 1) + (resetOff ? 0 : 1));
+    expect(await rows(), 3);
+    expect(await nextBorrowIsClean(), isTrue);
+  });
+
+  test('commitWithLeading: a leading statement fails — its index, rolled back',
+      () async {
+    if (skipped()) return;
+    final uow = PostgresUnitOfWork(pool);
+    await uow.begin();
+    await expectLater(
+      uow.commitWithLeading([
+        PgBatchQuery(r'SELECT ($1::int4 / 0)::text', [Param.int4(1)]),
+        insert(1, 'a', 1),
+      ], insert(2, 'b', 2)),
+      throwsA(isA<PgBatchQueryFailedException>()
+          .having((e) => e.index, 'index', 0)),
+    );
+    expect(uow.isActive, isFalse);
+    expect(await rows(), 0);
+    expect(await nextBorrowIsClean(), isTrue);
+  });
+
+  test('commitWithLeading: last fails — index leading.length, rolled back',
+      () async {
+    if (skipped()) return;
+    final uow = PostgresUnitOfWork(pool);
+    await uow.begin();
+    await expectLater(
+      uow.commitWithLeading([insert(1, 'a', 1)], insert(1, 'dup', 2)),
+      throwsA(isA<PgBatchQueryFailedException>()
+          .having((e) => e.index, 'index', 1)
+          .having(
+              (e) => e.serverMessage, 'message', contains('duplicate key'))),
+    );
+    expect(await rows(), 0);
+    expect(await nextBorrowIsClean(), isTrue);
+  });
+
+  test('commitWithLeading: COMMIT fails — PostgresCommitFailedException',
+      () async {
+    if (skipped()) return;
+    final uow = PostgresUnitOfWork(pool);
+    await uow.begin();
+    await expectLater(
+      uow.commitWithLeading([insert(1, 'a', 7)], insert(2, 'b', 7)),
+      throwsA(isA<PostgresCommitFailedException>()),
+    );
+    expect(await rows(), 0);
+    expect(await nextBorrowIsClean(), isTrue);
+  });
+
+  test('commitWithLeading with no leading statements is commitWith', () async {
+    if (skipped()) return;
+    final uow = PostgresUnitOfWork(pool);
+    await uow.begin();
+    (await uow.commitWithLeading(const [], insert(1, 'a', 1))).release();
+    expect(await rows(), 1);
+  });
+
+  test('commitWith: a failing statement is a PgBatchQueryFailedException 0',
+      () async {
+    if (skipped()) return;
+    final uow = PostgresUnitOfWork(pool);
+    await uow.begin();
+    await run(uow.executor, insert(1, 'a', 1));
+    await expectLater(
+      uow.commitWith(insert(1, 'dup', 2)),
+      throwsA(isA<PgBatchQueryFailedException>()
+          .having((e) => e.index, 'index', 0)),
+    );
+  });
+
   test('after success: commit, rollback and close send nothing', () async {
     if (skipped()) return;
     final uow = PostgresUnitOfWork(pool);

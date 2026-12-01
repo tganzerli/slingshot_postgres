@@ -30,6 +30,7 @@ the HTTP results come from the M4 only.
   contention metrics for your dashboards.
 - **Transactions your way:** `withTransaction`, libpq pipeline mode for bulk writes (`withPipelinedTransaction`),
   `PostgresUnitOfWork.commitWith` to send the last statement and the `COMMIT` in one round-trip (rows back),
+  `commitWithLeading` to put setup statements ahead of it in the same round-trip,
   per-transaction diagnostics, and the `UnitOfWork`/`Repository` contract of
   [`slingshot`](https://pub.dev/packages/slingshot).
 - **Zero-copy reads:** result rows are decoded in place from the native result, in text or binary format, with
@@ -144,7 +145,7 @@ Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 8`.
 - **Batches.** `executeBatch` sends several independent statements, each with its own parameters
   (`PgBatchQuery`), in one network round-trip and returns one result set per statement, in order; with the
   statement cache on, every statement goes through it. The first failing statement aborts the rest and is named
-  in the `QueryFailedException`; a transaction around the batch stays open for its owner. The capability is the
+  in a `PgBatchQueryFailedException` (a `QueryFailedException` with the statement's `index`); a transaction around the batch stays open for its owner. The capability is the
   `PostgresBatchExecutor` interface, so an executor that wraps another implements it and forwards to keep the
   saving. With a native library older than ABI MINOR 8 the statements run one after the other, with the same
   results.

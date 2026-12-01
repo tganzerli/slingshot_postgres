@@ -711,32 +711,37 @@ class PostgresQueryExecutor
     try {
       return await _runBatch(queries, binaryResult);
     } on _BatchItemFailed catch (f) {
-      Error.throwWithStackTrace(f.error, f.stackTrace);
+      f.rethrowIndexed();
     }
   }
 
-  /// Runs [last] and a `COMMIT` as one batch (one round-trip with ABI
-  /// MINOR 8, `execute` + `COMMIT` in series otherwise) and returns the
-  /// result set of [last]. The batch goes under a single Sync, so a failing
-  /// [last] makes the server skip the `COMMIT` and leaves the transaction
-  /// aborted: its [QueryFailedException] propagates as is. A failing
-  /// `COMMIT` is raised as [PostgresCommitFailedException]. Used by
-  /// `PostgresUnitOfWork.commitWith`, which owns the transaction state.
+  /// Runs [leading], [last] and a `COMMIT` as one batch (one round-trip with
+  /// ABI MINOR 8, in series otherwise) and returns the result set of [last].
+  /// The batch goes under a single Sync, so a failing statement makes the
+  /// server skip the rest and the `COMMIT`, leaving the transaction aborted:
+  /// its error propagates as a [PgBatchQueryFailedException] with its index
+  /// (`leading.length` for [last]). A failing `COMMIT` is raised as
+  /// [PostgresCommitFailedException]. Used by `PostgresUnitOfWork.commitWith`
+  /// and `commitWithLeading`, which own the transaction state.
   @internal
   Future<PostgresResultSet> executeThenCommit(PgBatchQuery last,
-      {bool binaryResult = false}) async {
+      {List<PgBatchQuery> leading = const [],
+      bool binaryResult = false}) async {
+    final commitIndex = leading.length + 1;
     final List<PostgresResultSet> sets;
     try {
-      sets =
-          await _runBatch([last, const PgBatchQuery('COMMIT')], binaryResult);
+      sets = await _runBatch(
+          [...leading, last, const PgBatchQuery('COMMIT')], binaryResult);
     } on _BatchItemFailed catch (f) {
-      if (f.index == 1) {
+      if (f.index == commitIndex) {
         throw PostgresCommitFailedException(f.error, f.stackTrace);
       }
-      Error.throwWithStackTrace(f.error, f.stackTrace);
+      f.rethrowIndexed();
     }
-    sets[1].release();
-    return sets[0];
+    for (var i = 0; i < sets.length; i++) {
+      if (i != leading.length) sets[i].release();
+    }
+    return sets[leading.length];
   }
 
   /// Body of [executeBatch]. A server error on item `i` is raised as
@@ -1095,12 +1100,19 @@ class PostgresQueryExecutor
   }
 }
 
-/// A server error on item [index] of a batch. Internal to this library:
-/// [PostgresQueryExecutor.executeBatch] unwraps it.
+/// A server error on item [index] of a batch. Internal to this library: the
+/// public entry points raise it as a [PgBatchQueryFailedException].
 final class _BatchItemFailed implements Exception {
   _BatchItemFailed(this.index, this.error, this.stackTrace);
 
   final int index;
   final QueryFailedException error;
   final StackTrace stackTrace;
+
+  /// Throws [error] as a [PgBatchQueryFailedException] carrying [index],
+  /// with the original stack trace.
+  Never rethrowIndexed() => Error.throwWithStackTrace(
+      PgBatchQueryFailedException(index, error.sql, error.serverMessage,
+          code: error.code),
+      stackTrace);
 }

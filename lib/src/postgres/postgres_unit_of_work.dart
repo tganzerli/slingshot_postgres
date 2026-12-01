@@ -37,7 +37,10 @@ import 'postgres_query_executor.dart';
 /// }
 /// ```
 class PostgresUnitOfWork
-    implements UnitOfWork<PostgresQueryExecutorContract>, PostgresCommitWith {
+    implements
+        UnitOfWork<PostgresQueryExecutorContract>,
+        PostgresCommitWith,
+        PostgresCommitWithLeading {
   final PostgresConnectionPool _pool;
 
   PooledConnection? _leased;
@@ -108,10 +111,22 @@ class PostgresUnitOfWork
   /// work. See [PostgresCommitWith.commitWith] for the failure contract.
   @override
   Future<PostgresResultSet> commitWith(PgBatchQuery last,
-      {bool binaryResult = false}) async {
+          {bool binaryResult = false}) =>
+      _commitWith(const [], last, binaryResult, 'commitWith');
+
+  /// Sends [leading], [last] and `COMMIT` in one round-trip and ends the
+  /// unit of work. See [PostgresCommitWithLeading.commitWithLeading].
+  @override
+  Future<PostgresResultSet> commitWithLeading(
+          List<PgBatchQuery> leading, PgBatchQuery last,
+          {bool binaryResult = false}) =>
+      _commitWith(leading, last, binaryResult, 'commitWithLeading');
+
+  Future<PostgresResultSet> _commitWith(List<PgBatchQuery> leading,
+      PgBatchQuery last, bool binaryResult, String name) async {
     if (!_active) {
       throw TransactionStateError(
-          'No active transaction; commitWith() without begin().');
+          'No active transaction; $name() without begin().');
     }
     if (_executor!.connectionLost) {
       // Same rule as commit(): never report a commit that cannot have
@@ -121,7 +136,8 @@ class PostgresUnitOfWork
     }
     final PostgresResultSet rs;
     try {
-      rs = await _executor!.executeThenCommit(last, binaryResult: binaryResult);
+      rs = await _executor!.executeThenCommit(last,
+          leading: leading, binaryResult: binaryResult);
     } on PostgresCommitFailedException {
       // The server already ended the transaction; nothing to roll back.
       await _releaseConnection();

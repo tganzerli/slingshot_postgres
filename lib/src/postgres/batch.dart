@@ -30,7 +30,8 @@ abstract interface class PostgresBatchExecutor {
   /// The caller releases every returned set.
   ///
   /// The statements must not depend on each other's results. The first one
-  /// that fails aborts the rest: a `QueryFailedException` names it, with the
+  /// that fails aborts the rest: a [PgBatchQueryFailedException] (a
+  /// `QueryFailedException`) names it by its `index` and SQL, with the
   /// server's message (and its SQLSTATE when the native library sends the
   /// batch; the sequential fallback for older libraries reports what
   /// `execute` reports), and the sets already read are released.
@@ -71,6 +72,48 @@ abstract interface class PostgresCommitWith {
   /// an older one the two statements run in series, with the same results.
   Future<PostgresResultSet> commitWith(PgBatchQuery last,
       {bool binaryResult = false});
+}
+
+/// Capability: end a unit of work with statements, then its last statement,
+/// then the `COMMIT`, all in one network round-trip.
+///
+/// Implemented by `PostgresUnitOfWork`. The same pattern as
+/// [PostgresCommitWith], which is this with no [leading] statements: a
+/// separate interface, so fakes and wrappers of `UnitOfWork` keep compiling,
+/// and code that takes any unit of work checks for it.
+abstract interface class PostgresCommitWithLeading {
+  /// Sends [leading], [last] and `COMMIT` together (after the transaction's
+  /// pending BEGIN, if any) and returns the result set of [last], which the
+  /// caller releases. The result sets of [leading] are released here.
+  ///
+  /// The failure contract is the one of [PostgresCommitWith.commitWith],
+  /// with one addition: when a statement fails, the error is a
+  /// [PgBatchQueryFailedException] whose `index` names it — `0` to
+  /// `leading.length - 1` for a leading statement, `leading.length` for
+  /// [last] — so the caller can tell a failed setup statement from a failed
+  /// [last]. The statements after a failed one, and the `COMMIT`, never ran.
+  /// A batch the library could not send, or one that came back short, is
+  /// still a plain `QueryFailedException` with no index: no single
+  /// statement is to blame.
+  Future<PostgresResultSet> commitWithLeading(
+      List<PgBatchQuery> leading, PgBatchQuery last,
+      {bool binaryResult = false});
+}
+
+/// A statement of a batch failed: [index] is its position in the list the
+/// caller sent. Thrown by [PostgresBatchExecutor.executeBatch] and
+/// [PostgresCommitWithLeading.commitWithLeading] when the server rejects a
+/// statement; a [QueryFailedException] like any other, with the position
+/// added, so code that catches [QueryFailedException] is unaffected. A batch
+/// that could not be sent, or came back short, stays a plain
+/// [QueryFailedException].
+final class PgBatchQueryFailedException extends QueryFailedException {
+  /// The failure of the statement at [index] of the batch.
+  PgBatchQueryFailedException(this.index, super.sql, super.serverMessage,
+      {super.code});
+
+  /// Position of the failed statement in the batch, from 0.
+  final int index;
 }
 
 /// The `COMMIT` sent by [PostgresCommitWith.commitWith] failed. The server

@@ -518,13 +518,43 @@ void main() {
             PgBatchQuery(r'SELECT ($1::int4 / 0)::text AS v /*k99-div2*/',
                 [Param.int4(1)]),
           ]),
-          throwsA(isA<QueryFailedException>()
+          throwsA(isA<PgBatchQueryFailedException>()
+              .having((e) => e.index, 'index', 1)
               .having((e) => e.sql, 'sql', contains('k99-div2'))));
       expect(cols(await batchOf(exec).executeBatch([mixed[1]])), [
         ['X']
       ]);
     });
   });
+
+  for (final sequential in [false, true]) {
+    test(
+        'a failure carries its index in the batch '
+        '(${sequential ? 'sequential fallback' : 'batched'})', () async {
+      final pool = await open(cache: 8);
+      if (pool == null) return;
+      PostgresQueryExecutor.debugForceSequentialBatch = sequential;
+      await withPostgresConnection(pool, (exec) async {
+        for (final at in [0, 1, 2]) {
+          final qs = [mixed[0], mixed[1], mixed[0]];
+          qs[at] = PgBatchQuery(
+              r'SELECT ($1::int4 / 0)::text AS v /*k115-idx*/',
+              [Param.int4(1)]);
+          await expectLater(
+              batchOf(exec).executeBatch(qs),
+              throwsA(isA<PgBatchQueryFailedException>()
+                  .having((e) => e.index, 'index', at)
+                  .having((e) => e.sql, 'sql', contains('k115-idx'))));
+        }
+        // Still a QueryFailedException for existing callers.
+        await expectLater(
+            batchOf(exec).executeBatch([
+              PgBatchQuery(r'SELECT ($1::int4 / 0)::text', [Param.int4(1)])
+            ]),
+            throwsA(isA<QueryFailedException>()));
+      });
+    });
+  }
 
   test('timeout: drained, the session kept', () async {
     final pool = await open(cache: 8);
