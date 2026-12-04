@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.1.17
+
+The pubspec declares the supported platforms (Linux and macOS, the targets of the pre-built native library), so
+pub.dev no longer lists Android, iOS and Windows. No code change; `lib/_native` is the one of 0.1.16.
+
 ## 0.1.16
 
 ### Added
