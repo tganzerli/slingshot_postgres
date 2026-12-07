@@ -85,6 +85,7 @@ export 'src/postgres/batch.dart'
         PostgresCommitWithLeading,
         PostgresCommitFailedException;
 export 'src/postgres/postgres_unit_of_work.dart' show PostgresUnitOfWork;
+export 'src/postgres/savepoint.dart' show PostgresSavepoints;
 export 'src/postgres/postgres_repository.dart' show PostgresRepository;
 export 'src/postgres/param.dart' show Param, SqlStmt;
 export 'src/postgres/with_transaction.dart'

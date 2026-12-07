@@ -55,7 +55,16 @@ Future<T> withTransactionOn<T>(
     await uow.commit();
     return result;
   } catch (_) {
-    await uow.rollback();
+    // A failed commit() already ended the unit: rolling it back again would
+    // replace the error with a TransactionStateError.
+    if (uow.isActive) {
+      try {
+        await uow.rollback();
+      } catch (_) {
+        // The caller gets the original error; releasing the connection has
+        // already rolled back, or does so below.
+      }
+    }
     rethrow;
   } finally {
     await uow.close();
@@ -94,7 +103,9 @@ Future<void> withPipelinedTransaction(
   final leased = await pool.acquire();
   try {
     final exec = PostgresQueryExecutor(pool.binding, leased.raw,
-        timeout: timeout, statementCache: pool.statementCacheEnabled);
+        lease: leased,
+        timeout: timeout,
+        statementCache: pool.statementCacheEnabled);
     await exec.executePipeline([
       'BEGIN',
       ...queries,

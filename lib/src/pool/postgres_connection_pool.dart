@@ -29,7 +29,7 @@ import 'dart:collection';
 import 'dart:ffi' as ffi;
 
 import 'package:slingshot/slingshot.dart'
-    show ConnectionLostException, QueryFailedException;
+    show ConnectionLostException, QueryFailedException, TransactionStateError;
 import 'package:meta/meta.dart';
 
 import '../internal/postgres_shared_binding.dart';
@@ -100,6 +100,10 @@ class PoolConfig {
   /// The default, `DISCARD ALL`, also deallocates statements prepared with
   /// SQL `PREPARE`. Code that prepares once per connection and executes on
   /// later borrows must pass `null` and keep its own session hygiene.
+  ///
+  /// With a native library older than ABI MINOR 6 the transaction state is
+  /// unknown: a `null` reset, or a custom one that runs inside a transaction,
+  /// does not roll it back.
   ///
   /// A connection returned inside a transaction is rolled back first, also
   /// with `null`: there the transaction state is read on the client
@@ -286,6 +290,33 @@ class PooledConnection {
   final PostgresConnectionPool _pool;
   bool _released = false;
 
+  /// An operation is using the connection, and what completes when it ends,
+  /// for a release that is waiting.
+  bool _busy = false;
+  Completer<void>? _idle;
+
+  /// Runs [op], one dispatch of an executor bound to this borrow, which may
+  /// take several round-trips. Refused with `TransactionStateError` after
+  /// [release], and with `QueryFailedException` while another one runs: a
+  /// connection does one thing at a time, and [release] waits for it.
+  @internal
+  Future<T> run<T>(String sql, Future<T> Function() op) async {
+    if (_released) {
+      throw TransactionStateError('The connection was released.');
+    }
+    if (_busy) {
+      throw QueryFailedException(
+          sql, 'another statement is in progress on this connection');
+    }
+    _busy = true;
+    try {
+      return await op();
+    } finally {
+      _busy = false;
+      _idle?.complete();
+    }
+  }
+
   PooledConnection._(
     this.raw,
     this._pool, {
@@ -293,12 +324,14 @@ class PooledConnection {
     this.queueDepthAtAcquire,
   });
 
-  /// Returns the connection to the pool. Idempotent.
   /// Returns the connection to the pool, after resetting its session with
-  /// [PoolConfig.sessionResetQuery]. Idempotent, and never throws.
+  /// [PoolConfig.sessionResetQuery]. Idempotent, and never throws. A
+  /// statement still in progress is waited for first (without a statement
+  /// timeout, for as long as it runs).
   Future<void> release() async {
     if (_released) return;
     _released = true;
+    if (_busy) await (_idle = Completer<void>()).future;
     try {
       await _pool._resetSession(raw);
     } finally {
@@ -578,6 +611,11 @@ class PostgresConnectionPool {
         await _rollbackIfInTransaction(conn, txStatus(conn));
       }
       return;
+    }
+    // A custom reset may run fine inside a transaction (`RESET ALL`), so the
+    // rollback cannot wait for the reset to fail as `DISCARD ALL` does.
+    if (txStatus != null) {
+      await _rollbackIfInTransaction(conn, txStatus(conn));
     }
     try {
       await run(query);

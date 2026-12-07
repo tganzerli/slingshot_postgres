@@ -4,6 +4,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.1.18
+
+### Added
+
+- `PostgresUnitOfWork.savepoint(body)`: runs `body` under a savepoint, released when it returns and rolled back when
+  it throws, leaving the rest of the transaction usable. Nestable; two round-trips each. New capability interface
+  `PostgresSavepoints`. No change to the `UnitOfWork` contract or to the native library.
+
+### Fixed
+
+- A connection released while a statement was still running (`close()`, `rollback()`, `commit()` or the end of
+  `withPostgresConnection` with a statement not awaited) went back to the pool with its transaction open, and the next
+  borrower committed it. The release now waits for the statement and then rolls back. Without a statement timeout it
+  waits for as long as the statement runs.
+- An executor kept after its unit of work or borrow ended could still send, in autocommit, on a connection that may
+  already belong to someone else.
+- An error thrown by the body of `withTransaction` while a statement was still running was replaced by the error of
+  the refused rollback.
+- A failed `COMMIT` inside `withTransaction` surfaced as `TransactionStateError` instead of the server's error.
+
+### Changed
+
+- Using an executor after `commit`, `rollback`, `close` or the end of `withPostgresConnection` throws
+  `TransactionStateError`.
+- A second operation on an executor while one is running throws `QueryFailedException` (before, the native library
+  usually refused it, but not between the steps of a multi-step operation).
+- With a native library older than ABI MINOR 6, the release cannot tell that a transaction is open: with
+  `sessionResetQuery: null`, or a custom reset that runs inside a transaction, it is not rolled back.
+
 ## 0.1.17
 
 The pubspec declares the supported platforms (Linux and macOS, the targets of the pre-built native library), so

@@ -171,6 +171,31 @@ Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 8`.
 
 Not included yet: `LISTEN`/`NOTIFY` delivery, streaming replication, multi-host failover, Windows.
 
+### Savepoints
+
+`savepoint` undoes part of a transaction and keeps the rest:
+
+```dart
+final uow = PostgresUnitOfWork(pool);
+await uow.begin();
+try {
+  (await uow.executor.execute("INSERT INTO log VALUES ('kept')")).release();
+  try {
+    await uow.savepoint(() async {
+      (await uow.executor.execute('INSERT INTO missing VALUES (1)')).release();
+    });
+  } on QueryFailedException {
+    // Only the savepoint scope was rolled back.
+  }
+  await uow.commit();
+} finally {
+  await uow.close();
+}
+```
+
+One scope at a time on a unit of work (nesting is fine, concurrent calls are not). The failure cases are in the
+documentation of `PostgresSavepoints`.
+
 ## Native library
 
 The package ships the native library pre-built in `lib/_native/<os>-<arch>/` for `linux-x64`, `linux-arm64`,

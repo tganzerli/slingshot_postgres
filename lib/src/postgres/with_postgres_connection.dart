@@ -33,7 +33,7 @@ Future<T> withPostgresConnection<T>(
   final leased = await pool.acquire();
   try {
     return await body(PostgresQueryExecutor(pool.binding, leased.raw,
-        statementCache: pool.statementCacheEnabled));
+        lease: leased, statementCache: pool.statementCacheEnabled));
   } finally {
     await leased.release();
   }

@@ -13,6 +13,7 @@ import '../decoder/postgres_result_row.dart';
 import '../pool/postgres_connection_pool.dart';
 import 'batch.dart';
 import 'postgres_query_executor.dart';
+import 'savepoint.dart';
 
 /// Postgres-backed [UnitOfWork] over a [PostgresConnectionPool].
 ///
@@ -29,23 +30,25 @@ import 'postgres_query_executor.dart';
 /// try {
 ///   await UserRepository(uow.executor).insert(user);
 ///   await uow.commit();
-/// } catch (_) {
-///   await uow.rollback();
-///   rethrow;
 /// } finally {
-///   await uow.close();
+///   await uow.close(); // rolls back if the commit was not reached
 /// }
 /// ```
 class PostgresUnitOfWork
     implements
         UnitOfWork<PostgresQueryExecutorContract>,
         PostgresCommitWith,
-        PostgresCommitWithLeading {
+        PostgresCommitWithLeading,
+        PostgresSavepoints {
   final PostgresConnectionPool _pool;
 
   PooledConnection? _leased;
   PostgresQueryExecutor? _executor;
   bool _active = false;
+
+  /// Open savepoints, outermost first, and the counter that names them.
+  final _savepoints = <String>[];
+  int _savepointSeq = 0;
 
   /// Builds a unit of work over the given pool. The binding is resolved
   /// internally from the pool — consumers no longer need to pass it
@@ -83,7 +86,9 @@ class PostgresUnitOfWork
     // round-trip per transaction versus the previous eager BEGIN.
     _leased = leased;
     _executor = PostgresQueryExecutor(_pool.binding, leased.raw,
-        deferredBegin: true, statementCache: _pool.statementCacheEnabled);
+        lease: leased,
+        deferredBegin: true,
+        statementCache: _pool.statementCacheEnabled);
     _active = true;
   }
 
@@ -99,6 +104,12 @@ class PostgresUnitOfWork
       // commit it cannot have performed.
       await _releaseConnection();
       throw const ConnectionLostException(sql: 'COMMIT');
+    }
+    if (_executor!.rollbackOnly) {
+      await close();
+      throw TransactionStateError(
+          'The transaction was rolled back: a savepoint scope could not be '
+          'undone.');
     }
     try {
       (await _executor!.execute('COMMIT')).release();
@@ -153,6 +164,67 @@ class PostgresUnitOfWork
   }
 
   @override
+  Future<T> savepoint<T>(Future<T> Function() body) async {
+    if (!_active) {
+      throw TransactionStateError(
+          'No active transaction; savepoint() without begin().');
+    }
+    final exec = _executor!;
+    final name = 'slingshot_sp_${++_savepointSeq}';
+    // As the first statement, the deferred BEGIN rides this round-trip.
+    (await exec.execute('SAVEPOINT $name')).release();
+    _savepoints.add(name);
+    final T result;
+    try {
+      result = await body();
+    } catch (_) {
+      await _rollbackToSavepoint(exec, name);
+      rethrow;
+    }
+    if (!identical(_executor, exec)) {
+      throw TransactionStateError('The transaction ended inside savepoint().');
+    }
+    if (_savepoints.isEmpty || _savepoints.last != name) {
+      await _rollbackToSavepoint(exec, name);
+      throw StateError('savepoint() scopes finished out of order');
+    }
+    try {
+      (await exec.execute('RELEASE SAVEPOINT $name')).release();
+    } on QueryFailedException {
+      await _rollbackToSavepoint(exec, name);
+      rethrow;
+    }
+    _savepoints.removeLast();
+    return result;
+  }
+
+  /// Undoes the savepoint [name]. Never throws: the caller already has the
+  /// error to report. Does nothing when the transaction of [exec] is over.
+  /// When the scope cannot be undone alone ([name] is not the innermost one,
+  /// or the `ROLLBACK TO` fails), the transaction becomes rollback-only. The
+  /// connection stays leased: a statement of another scope may be in flight.
+  Future<void> _rollbackToSavepoint(
+      PostgresQueryExecutor exec, String name) async {
+    if (!identical(_executor, exec) ||
+        exec.connectionLost ||
+        exec.rollbackOnly) {
+      return;
+    }
+    if (_savepoints.isEmpty || _savepoints.last != name) {
+      exec.markRollbackOnly();
+      return;
+    }
+    _savepoints.removeLast();
+    try {
+      (await exec
+              .execute('ROLLBACK TO SAVEPOINT $name; RELEASE SAVEPOINT $name'))
+          .release();
+    } catch (_) {
+      exec.markRollbackOnly();
+    }
+  }
+
+  @override
   Future<void> rollback() async {
     if (!_active) {
       throw TransactionStateError(
@@ -168,7 +240,7 @@ class PostgresUnitOfWork
       throw const ConnectionLostException(sql: 'ROLLBACK');
     }
     try {
-      (await _executor!.execute('ROLLBACK')).release();
+      (await _sendRollback()).release();
     } finally {
       await _releaseConnection();
     }
@@ -184,7 +256,7 @@ class PostgresUnitOfWork
     // executor already knew.
     if (!_executor!.connectionLost) {
       try {
-        (await _executor!.execute('ROLLBACK')).release();
+        (await _sendRollback()).release();
       } catch (_) {
         // best-effort
       }
@@ -192,11 +264,16 @@ class PostgresUnitOfWork
     await _releaseConnection();
   }
 
+  Future<PostgresResultSet> _sendRollback() => _executor!.rollbackOnly
+      ? _executor!.rollbackMarked()
+      : _executor!.execute('ROLLBACK');
+
   Future<void> _releaseConnection() async {
     final leased = _leased;
     _leased = null;
     _executor = null;
     _active = false;
+    _savepoints.clear();
     if (leased != null) {
       await leased.release();
     }

@@ -39,7 +39,7 @@ Future<T> withTransactionInstrumented<T>(
   final total = Stopwatch()..start();
   final leased = await pool.acquire();
   final exec = PostgresQueryExecutor(pool.binding, leased.raw,
-      statementCache: pool.statementCacheEnabled);
+      lease: leased, statementCache: pool.statementCacheEnabled);
 
   final acquireWaitUs = leased.acquireWaitUs ?? 0;
   final queueDepth = leased.queueDepthAtAcquire ?? 0;

@@ -17,6 +17,7 @@ import 'package:meta/meta.dart';
 import '../bindings/postgres_binding.dart';
 import '../decoder/postgres_result_row.dart';
 import '../native/postgres_native_pool.dart' show WorkerPortCode;
+import '../pool/postgres_connection_pool.dart' show PooledConnection;
 import 'batch.dart';
 import 'param.dart';
 import 'query_phase_diagnostics.dart';
@@ -121,7 +122,28 @@ class PostgresQueryExecutor
   bool get connectionLost => _lost != null;
   ConnectionLostException? _lost;
 
+  /// Set when the transaction may only be rolled back (a savepoint scope
+  /// could not be undone): every later dispatch is refused, so nothing more
+  /// is written and nothing can be committed.
+  bool get rollbackOnly => _rollbackOnly;
+  bool _rollbackOnly = false;
+
+  @internal
+  void markRollbackOnly() => _rollbackOnly = true;
+
+  /// The `ROLLBACK` of a transaction marked [rollbackOnly].
+  @internal
+  Future<PostgresResultSet> rollbackMarked() async {
+    final lease = _lease;
+    return lease == null
+        ? _executeSimple('ROLLBACK')
+        : lease.run('ROLLBACK', () => _executeSimple('ROLLBACK'));
+  }
+
   void _refuseIfLost() {
+    if (_rollbackOnly) {
+      throw TransactionStateError('The transaction can only be rolled back.');
+    }
     final lost = _lost;
     if (lost != null) throw lost;
   }
@@ -190,13 +212,25 @@ class PostgresQueryExecutor
   /// that case, so only a hand-built executor can hit it).
   final bool _statementCache;
 
+  /// The borrow this executor serves; `null` for the pool's own executors,
+  /// which run during the release itself.
+  final PooledConnection? _lease;
+
+  Future<T> _use<T>(String sql, Future<T> Function() op) async {
+    _refuseIfLost();
+    final lease = _lease;
+    return lease == null ? op() : lease.run(sql, op);
+  }
+
   PostgresQueryExecutor(this._binding, this._conn,
-      {Duration? timeout,
+      {PooledConnection? lease,
+      Duration? timeout,
       QueryPhaseSink? phaseSink,
       bool deferredBegin = false,
       bool applyDeferredReset = true,
       bool statementCache = false})
-      : _timeout = timeout,
+      : _lease = lease,
+        _timeout = timeout,
         _phaseSink = phaseSink,
         _pendingBegin = deferredBegin,
         _resetUnchecked = applyDeferredReset,
@@ -260,7 +294,12 @@ class PostgresQueryExecutor
     String sql, {
     List<Param> params = const [],
     bool binaryResult = false,
-  }) async {
+  }) =>
+      _use(sql, () => _execute(sql, params, binaryResult));
+
+  /// Body of [execute], for calls made from within another operation.
+  Future<PostgresResultSet> _execute(
+      String sql, List<Param> params, bool binaryResult) async {
     _refuseIfLost();
     final reset = _takeReset();
     // Fast path: zero params + text result → Simple Query Protocol
@@ -358,7 +397,7 @@ class PostgresQueryExecutor
     if (!_consumePrefixResults(reset: reset, begin: begin)) {
       await _recoverFailedReset();
       _pendingBegin = begin;
-      return execute(sql);
+      return _execute(sql, const [], false);
     }
     // Next result is the first statement's — reuse the head-decode +
     // drain path (handles error-with-message + connection cleanup).
@@ -591,7 +630,7 @@ class PostgresQueryExecutor
         !_consumePrefixResults(reset: reset, begin: begin)) {
       await _recoverFailedReset();
       _pendingBegin = begin;
-      return execute(sql, params: params, binaryResult: binaryResult);
+      return _execute(sql, params, binaryResult);
     }
     final rs =
         _drainResults(sql, binary: binaryResult, withSqlstate: cached != null);
@@ -709,7 +748,8 @@ class PostgresQueryExecutor
   Future<List<PostgresResultSet>> executeBatch(List<PgBatchQuery> queries,
       {bool binaryResult = false}) async {
     try {
-      return await _runBatch(queries, binaryResult);
+      return await _use(queries.isEmpty ? 'batch' : queries.first.sql,
+          () => _runBatch(queries, binaryResult));
     } on _BatchItemFailed catch (f) {
       f.rethrowIndexed();
     }
@@ -730,8 +770,10 @@ class PostgresQueryExecutor
     final commitIndex = leading.length + 1;
     final List<PostgresResultSet> sets;
     try {
-      sets = await _runBatch(
-          [...leading, last, const PgBatchQuery('COMMIT')], binaryResult);
+      sets = await _use(
+          last.sql,
+          () => _runBatch(
+              [...leading, last, const PgBatchQuery('COMMIT')], binaryResult));
     } on _BatchItemFailed catch (f) {
       if (f.index == commitIndex) {
         throw PostgresCommitFailedException(f.error, f.stackTrace);
@@ -757,8 +799,7 @@ class PostgresQueryExecutor
       try {
         for (; i < queries.length; i++) {
           final q = queries[i];
-          out.add(await execute(q.sql,
-              params: q.params, binaryResult: binaryResult));
+          out.add(await _execute(q.sql, q.params, binaryResult));
         }
       } on QueryFailedException catch (error, stackTrace) {
         for (final rs in out) {
@@ -937,7 +978,11 @@ class PostgresQueryExecutor
   /// SECURITY: [reads] must be program-synthesized, never external
   /// input — values travel as SQL text. For untrusted values use
   /// [execute] with `params` (Extended Query Protocol), one per call.
-  Future<List<PostgresResultSet>> executeMultiRead(List<String> reads) async {
+  Future<List<PostgresResultSet>> executeMultiRead(List<String> reads) => _use(
+      reads.isEmpty ? 'multi-read' : reads.first,
+      () => _executeMultiRead(reads));
+
+  Future<List<PostgresResultSet>> _executeMultiRead(List<String> reads) async {
     _refuseIfLost();
     final reset = _takeReset();
     if (reads.isEmpty) {
@@ -1002,7 +1047,7 @@ class PostgresQueryExecutor
     if (!_consumePrefixResults(reset: reset, begin: fused)) {
       await _recoverFailedReset();
       _pendingBegin = fused;
-      return executeMultiRead(reads);
+      return _executeMultiRead(reads);
     }
 
     final out = <PostgresResultSet>[];
@@ -1050,7 +1095,11 @@ class PostgresQueryExecutor
   /// sequential `execute()`.
   ///
   /// Added in ABI MAJOR 1 MINOR 1.
-  Future<void> executePipeline(List<String> queries) async {
+  Future<void> executePipeline(List<String> queries) => _use(
+      queries.isEmpty ? 'pipeline' : queries.first,
+      () => _executePipeline(queries));
+
+  Future<void> _executePipeline(List<String> queries) async {
     _refuseIfLost();
     // A deferred BEGIN is sent standalone here rather than fused as the
     // pipeline's first query. Fusing it is a valid optimization now that
