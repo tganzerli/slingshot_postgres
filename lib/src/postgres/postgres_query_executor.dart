@@ -246,6 +246,20 @@ class PostgresQueryExecutor
     return true;
   }
 
+  /// Puts back the reset and the deferred BEGIN of a request that never
+  /// reached the server: marshalling threw, or the native submit refused it
+  /// (it refuses before taking the slot). Without this the statements that
+  /// follow would run in autocommit, or on the previous borrower's session.
+  void _restorePrefix({required bool reset, required bool begin}) {
+    if (begin) _pendingBegin = true;
+    if (reset) {
+      DeferredSessionReset.mark(_conn,
+          preservePrepared:
+              identical(_reset, DeferredSessionReset.preservingPrepared));
+      _resetUnchecked = true;
+    }
+  }
+
   /// The reset taken by [_takeReset]: the full one, or the one that keeps
   /// prepared statements (`PoolConfig.preservePreparedStatements`).
   ResetStatements _reset = DeferredSessionReset.full;
@@ -346,7 +360,12 @@ class PostgresQueryExecutor
 
   Future<PostgresResultSet> _beginThenExtended(
       String sql, List<Param> params, bool binaryResult) async {
-    (await _executeSimple('BEGIN')).release();
+    try {
+      (await _executeSimple('BEGIN')).release();
+    } catch (_) {
+      _pendingBegin = true;
+      rethrow;
+    }
     return _executeExtended(sql, params, binaryResult);
   }
 
@@ -372,6 +391,7 @@ class PostgresQueryExecutor
     final port = ReceivePort();
     final timeoutMs = _timeout?.inMilliseconds ?? 0;
     int portCode;
+    var submitted = false;
     try {
       for (var i = 0; i < parts.length; i++) {
         final p = parts[i].toNativeUtf8();
@@ -384,7 +404,11 @@ class PostgresQueryExecutor
         throw QueryFailedException(
             sql, 'libpq refused to send query (fused prefix)');
       }
+      submitted = true;
       portCode = await _awaitNative(port);
+    } catch (_) {
+      if (!submitted) _restorePrefix(reset: reset, begin: begin);
+      rethrow;
     } finally {
       for (final p in allocated) {
         malloc.free(p);
@@ -532,6 +556,7 @@ class PostgresQueryExecutor
     MarshalledParams? marshalled;
     final timeoutMs = _timeout?.inMilliseconds ?? 0;
     int portCode;
+    var submitted = false;
     var submitUs = 0, waitUs = 0;
     try {
       marshalled = marshalParams(params);
@@ -601,6 +626,7 @@ class PostgresQueryExecutor
       if (status != 1) {
         throw QueryFailedException(sql, 'libpq refused to send query (params)');
       }
+      submitted = true;
       if (sw != null) {
         // Extended-path submit also covers `marshalParams`.
         submitUs = sw.elapsedMicroseconds;
@@ -611,6 +637,9 @@ class PostgresQueryExecutor
         waitUs = sw.elapsedMicroseconds;
         sw.reset();
       }
+    } catch (_) {
+      if (!submitted) _restorePrefix(reset: reset, begin: begin);
+      rethrow;
     } finally {
       // The C side dup-copied, so these buffers were never needed past
       // dispatch. They are freed here, once dispatch returned and, on
@@ -653,11 +682,12 @@ class PostgresQueryExecutor
   /// keep the conn idle for the next dispatch. Mirrors the worker
   /// loop's drain-or-leak pattern.
   ///
-  /// Nothing here waits on the server for a multi-statement string: the
-  /// worker drained every result before it notified, so [_drainTrailing]
-  /// only dequeues (`native_pool.h`, `pool_submit_query`). Until
-  /// 2026-11-04 the simple path notified on the first result and this
-  /// drain blocked the isolate in `PQgetResult`, outside the timeout.
+  /// Nothing here waits on the server: the worker drained every result
+  /// before it notified, so [_drainTrailing] only dequeues (`native_pool.h`,
+  /// `pool_submit_query`). Until 2026-11-04 the simple path notified on the
+  /// first result and this drain blocked the isolate in `PQgetResult`,
+  /// outside the timeout; the uncached parameterised path did the same until
+  /// 2026-12-09, and a `COPY` on it reached the decoder as a result.
   ///
   /// ABI MINOR 2: the head result's status is inspected — a SQL error
   /// (e.g. `SELECT * FROM missing_table`) previously surfaced as an
@@ -820,8 +850,8 @@ class PostgresQueryExecutor
       // As in executeMultiRead: a deferred BEGIN still opens the
       // transaction the caller will end.
       if (_pendingBegin) {
-        _pendingBegin = false;
         (await _executeSimple('BEGIN')).release();
+        _pendingBegin = false;
       }
       return const [];
     }
@@ -842,6 +872,7 @@ class PostgresQueryExecutor
     final port = ReceivePort();
     final timeoutMs = _timeout?.inMilliseconds ?? 0;
     int portCode;
+    var submitted = false;
     try {
       for (var i = 0; i < prefixes.length; i++) {
         final p = prefixes[i].toNativeUtf8();
@@ -893,7 +924,11 @@ class PostgresQueryExecutor
         throw QueryFailedException(
             queries.first.sql, 'libpq refused to send query (batch)');
       }
+      submitted = true;
       portCode = await _awaitNative(port);
+    } catch (_) {
+      if (!submitted) _restorePrefix(reset: reset, begin: begin);
+      rethrow;
     } finally {
       // The C side dup-copied everything before the submit returned.
       for (final p in allocated) {
@@ -991,8 +1026,8 @@ class PostgresQueryExecutor
       // the transaction so the caller's commit/rollback has a txn to
       // act on. Fall back to a standalone BEGIN.
       if (_pendingBegin) {
-        _pendingBegin = false;
         (await _executeSimple('BEGIN')).release();
+        _pendingBegin = false;
       }
       return const [];
     }
@@ -1008,6 +1043,7 @@ class PostgresQueryExecutor
     final port = ReceivePort();
     final timeoutMs = _timeout?.inMilliseconds ?? 0;
     int portCode;
+    var submitted = false;
     try {
       var slot = 0;
       for (var i = 0; i < resetLen; i++) {
@@ -1031,7 +1067,11 @@ class PostgresQueryExecutor
         throw QueryFailedException(reads.first,
             'multi-read dispatch failed (slot busy or libpq error)');
       }
+      submitted = true;
       portCode = await _awaitNative(port);
+    } catch (_) {
+      if (!submitted) _restorePrefix(reset: reset, begin: fused);
+      rethrow;
     } finally {
       for (final p in allocated) {
         malloc.free(p);
@@ -1083,9 +1123,11 @@ class PostgresQueryExecutor
   /// **Composable inside an external transaction (since 2026-07-29):**
   /// a healthy open transaction survives the pipeline, so the pattern
   /// `withTransaction(pool, (exec) => exec.executePipeline(writes))`
-  /// persists the writes on the outer `COMMIT`. An aborted transaction
-  /// (a mid-pipeline error) is still rolled back natively before the
-  /// connection returns to the pool. For a self-contained batch that
+  /// persists the writes on the outer `COMMIT`. A failed statement throws
+  /// [QueryFailedException] carrying that statement and the server's
+  /// message; a transaction the caller held stays aborted until their
+  /// `ROLLBACK`, and one the pipeline opened is rolled back. With a native
+  /// library older than ABI MINOR 9 the error is not reported. For a self-contained batch that
   /// owns its own `BEGIN`/`COMMIT`, prefer [withPipelinedTransaction].
   /// If you open a `BEGIN` via a raw pipeline yourself, the matching
   /// `COMMIT`/`ROLLBACK` is your responsibility.
@@ -1103,8 +1145,8 @@ class PostgresQueryExecutor
     _refuseIfLost();
     // A deferred BEGIN is sent standalone here rather than fused as the
     // pipeline's first query. Fusing it is a valid optimization now that
-    // the pipeline primitive only rolls back an *aborted* (INERROR)
-    // transaction and leaves a healthy open one alone (2026-07-29, see
+    // the pipeline primitive only rolls back an aborted transaction it
+    // opened itself and leaves a healthy open one alone (see
     // `native_pool_worker.c`), so a fused BEGIN whose COMMIT arrives on a
     // later submit would survive — but that saving is deferred to its own
     // perf change (needs a benchmark). The common transaction shape
@@ -1113,8 +1155,8 @@ class PostgresQueryExecutor
     // A pending session reset goes standalone for the same reason.
     if (_takeReset()) await _standaloneReset();
     if (_pendingBegin) {
-      _pendingBegin = false;
       (await _executeSimple('BEGIN')).release();
+      _pendingBegin = false;
     }
     if (queries.isEmpty) return;
 
@@ -1145,7 +1187,27 @@ class PostgresQueryExecutor
     }
     _checkPortCode(portCode, queries.first,
         'pipeline aborted (dispatch error or shutdown)');
-    // Watcher already drained N+1 PGresults; nothing for caller to do.
+    _throwPipelineError(queries);
+  }
+
+  /// Raises the failed statement the worker kept, if any.
+  void _throwPipelineError(List<String> queries) {
+    final take = _binding.poolTakePipelineError;
+    if (take == null) return;
+    final index = calloc<ffi.Int32>();
+    try {
+      final result = take(_conn, index);
+      if (result == ffi.nullptr) return;
+      var msg = _binding.getErrorMessage(result).toDartString().trimRight();
+      final state = _binding.getErrorSqlstate?.call(result);
+      if (state != null && state != ffi.nullptr) {
+        msg = '$msg [SQLSTATE ${state.toDartString()}]';
+      }
+      _binding.clearResult(result);
+      throw QueryFailedException(queries[index.value], msg);
+    } finally {
+      calloc.free(index);
+    }
   }
 }
 

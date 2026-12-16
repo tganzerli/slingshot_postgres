@@ -141,11 +141,13 @@ void main() {
         // libpq pipeline semantics: queries after the failure get
         // PGRES_PIPELINE_ABORTED. The COMMIT in BEGIN+inserts+COMMIT
         // then becomes a ROLLBACK effectively.
-        await withPipelinedTransaction(pool, [
-          "INSERT INTO pipeline_test (id, payload) VALUES (1, 'first')",
-          "INSERT INTO pipeline_test (id, payload) VALUES (1, 'duplicate')",
-          "INSERT INTO pipeline_test (id, payload) VALUES (2, 'second')",
-        ]);
+        await expectLater(
+            withPipelinedTransaction(pool, [
+              "INSERT INTO pipeline_test (id, payload) VALUES (1, 'first')",
+              "INSERT INTO pipeline_test (id, payload) VALUES (1, 'duplicate')",
+              "INSERT INTO pipeline_test (id, payload) VALUES (2, 'second')",
+            ]),
+            throwsA(isA<QueryFailedException>()));
 
         // After the pipeline returns, no rows should remain — the
         // transaction was aborted by the duplicate-key error.
@@ -209,21 +211,15 @@ void main() {
         await _resetTable(b, pool);
 
         // A duplicate-key error inside the pipeline aborts the surrounding
-        // transaction (INERROR → native ROLLBACK), so nothing persists.
-        // Whether that error surfaces as a Dart exception is a separate,
-        // pre-existing gap (the pipeline drain does not inspect
-        // PQresultStatus) tracked as a follow-up — this test pins only the
-        // persistence invariant and tolerates either outcome.
-        try {
-          await withTransaction(pool, (exec) async {
-            await (exec as PostgresQueryExecutor).executePipeline([
-              "INSERT INTO pipeline_test (id, payload) VALUES (1, 'first')",
-              "INSERT INTO pipeline_test (id, payload) VALUES (1, 'duplicate')",
-            ]);
-          });
-        } catch (_) {
-          // Tolerated: once the error-surfacing gap is closed, this fires.
-        }
+        // transaction and throws, so nothing persists.
+        await expectLater(
+            withTransaction(pool, (exec) async {
+              await (exec as PostgresQueryExecutor).executePipeline([
+                "INSERT INTO pipeline_test (id, payload) VALUES (1, 'first')",
+                "INSERT INTO pipeline_test (id, payload) VALUES (1, 'duplicate')",
+              ]);
+            }),
+            throwsA(isA<QueryFailedException>()));
 
         final n = await withTransaction(pool, (exec) async {
           final rs =

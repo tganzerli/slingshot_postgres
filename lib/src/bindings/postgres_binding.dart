@@ -267,6 +267,11 @@ typedef _PoolSubmitBatchDart = int Function(
     int,
     int);
 
+typedef _PoolTakePipelineErrorNative = ffi.Pointer<ffi.Void> Function(
+    ffi.Pointer<ffi.Void> conn, ffi.Pointer<ffi.Int32> indexOut);
+typedef _PoolTakePipelineErrorDart = ffi.Pointer<ffi.Void> Function(
+    ffi.Pointer<ffi.Void> conn, ffi.Pointer<ffi.Int32> indexOut);
+
 typedef _GetErrorSqlstateNative = ffi.Pointer<Utf8> Function(
     ffi.Pointer<ffi.Void>);
 typedef _GetErrorSqlstateDart = ffi.Pointer<Utf8> Function(
@@ -409,8 +414,8 @@ class PostgresBinding {
   /// contract as [poolSubmitQuery] (single int64 = 1 / 2 after the
   /// worker drains all results). Returns 1 on dispatch success.
   ///
-  /// **v1 limitation:** the worker drains and discards all N+1
-  /// results; row data is not surfaced to the Dart side. Suitable
+  /// **v1 limitation:** row data is not surfaced to the Dart side; the
+  /// worker keeps only the first error (`pool_take_pipeline_error`). Suitable
   /// for bulk DML where command tags are the only relevant output.
   final int Function(
       ffi.Pointer<ffi.Void> conn,
@@ -565,6 +570,12 @@ class PostgresBinding {
   final ffi.Pointer<Utf8> Function(ffi.Pointer<ffi.Void> result)?
       getErrorSqlstate;
 
+  /// `pool_take_pipeline_error` in `native_pool.h`: the failed statement of
+  /// the last pipeline, owned by the caller. `null` before MINOR 9.
+  final ffi.Pointer<ffi.Void> Function(
+          ffi.Pointer<ffi.Void> conn, ffi.Pointer<ffi.Int32> indexOut)?
+      poolTakePipelineError;
+
   /// ABI MINOR 8: `nQueries` Extended queries, each with its own params
   /// (flat arrays, `nParams[i]` entries per query, in order), in one
   /// pipeline under one Sync after the prefixes; through the statement cache
@@ -670,6 +681,7 @@ class PostgresBinding {
     this.poolSubmitQueryCached,
     this.poolSetStatementCacheCapacity,
     this.getErrorSqlstate,
+    this.poolTakePipelineError,
     this.poolSubmitBatch,
   });
 
@@ -745,6 +757,11 @@ class PostgresBinding {
       poolSubmitBatch: lib.providesSymbol('pool_submit_batch')
           ? lib.lookupFunction<_PoolSubmitBatchNative, _PoolSubmitBatchDart>(
               'pool_submit_batch')
+          : null,
+      // Looked up only if present, so a MINOR 8 library still loads.
+      poolTakePipelineError: lib.providesSymbol('pool_take_pipeline_error')
+          ? lib.lookupFunction<_PoolTakePipelineErrorNative,
+              _PoolTakePipelineErrorDart>('pool_take_pipeline_error')
           : null,
       getErrorSqlstate: lib.providesSymbol('get_error_sqlstate')
           ? lib.lookupFunction<_GetErrorSqlstateNative, _GetErrorSqlstateDart>(

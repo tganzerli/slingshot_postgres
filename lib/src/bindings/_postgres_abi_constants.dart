@@ -63,4 +63,8 @@ const int kExpectedAbiMajor = 2;
 /// 7 → 8 in 2026-11-16: added `pool_submit_batch` (N Extended queries with
 /// their own params in one pipeline, through the statement cache when asked).
 /// Existing symbols unchanged.
-const int kExpectedAbiMinor = 8;
+///
+/// 8 → 9 in 2026-12-08: added `pool_take_pipeline_error`, so a failed
+/// statement of `pool_submit_pipeline` reaches Dart. Existing symbols
+/// unchanged.
+const int kExpectedAbiMinor = 9;

@@ -450,8 +450,8 @@ static int64_t execute_single(native_conn_t* conn,
 // Pipeline execution path
 // ─────────────────────────────────────────────────────────────────
 //
-// v1 contract: the worker drains ALL `query_count + 1` PGresults
-// (the +1 is the sync sentinel) and discards them via `PQclear`.
+// v1 contract: the worker drains every PGresult up to the Sync and
+// discards them, keeping only the first error (ABI MINOR 9).
 // The Dart side receives a single int64=1 acknowledgement. Row
 // data is not surfaced — same limitation as the legacy
 // `start_pipeline_async` in MAJOR 1. Useful for batched DML
@@ -464,6 +464,11 @@ static int64_t execute_pipeline(native_conn_t* conn,
     PGconn* pg = conn->pg;
     int sock = PQsocket(pg);
     if (sock < 0) return WORKER_PORT_ABORTED;
+
+    PQclear(conn->pipeline_error);  // an error nobody took
+    conn->pipeline_error = NULL;
+    // Decides at the end whose transaction an error aborted.
+    const PGTransactionStatusType before = PQtransactionStatus(pg);
 
     if (PQenterPipelineMode(pg) == 0) return WORKER_PORT_ABORTED;
 
@@ -502,10 +507,11 @@ static int64_t execute_pipeline(native_conn_t* conn,
         return WORKER_PORT_ABORTED;
     }
 
-    int32_t remaining = query_count + 1;  // queries + sync sentinel
+    int32_t answered = 0;  // results seen so far
+    int synced = 0;
     int64_t status = WORKER_PORT_OK;
 
-    while (remaining > 0) {
+    while (!synced) {
         if (atomic_load(&conn->shutdown_requested)) {
             issue_cancel(pg);
             atomic_store(&conn->health, CONN_HEALTH_LOST);
@@ -547,28 +553,44 @@ static int64_t execute_pipeline(native_conn_t* conn,
         }
 
         // Not busy → drain one result. In pipeline mode PQgetResult
-        // returns a sequence ending in PGRES_PIPELINE_SYNC, with
-        // NULL separators between queries. Count only non-NULL.
+        // returns a sequence ending in PGRES_PIPELINE_SYNC, with NULL
+        // separators between queries. Stop at the Sync rather than count:
+        // an error raised at the Sync itself (a deferred constraint with
+        // no explicit COMMIT) is one result more.
         PGresult* r = PQgetResult(pg);
-        if (r != NULL) {
+        if (r == NULL) continue;  // separator; loop re-checks PQisBusy
+        const ExecStatusType rs = PQresultStatus(r);
+        if (rs == PGRES_COPY_OUT || rs == PGRES_COPY_IN ||
+            rs == PGRES_COPY_BOTH) {
+            // COPY never reaches the Sync on its own: drop the session, as
+            // cancel_and_drain does. The caller sees the connection lost.
             PQclear(r);
-            remaining--;
+            atomic_store(&conn->health, CONN_HEALTH_LOST);
+            status = WORKER_PORT_ABORTED;
+            break;
         }
-        // NULL = separator; outer loop re-checks PQisBusy.
+        if (rs == PGRES_PIPELINE_SYNC) {
+            synced = 1;
+        } else if ((rs == PGRES_FATAL_ERROR || rs == PGRES_BAD_RESPONSE)
+                   && conn->pipeline_error == NULL) {
+            conn->pipeline_error = r;  // kept for pool_take_pipeline_error
+            conn->pipeline_error_index =
+                answered < query_count ? answered : query_count - 1;
+            answered++;
+            continue;
+        }
+        answered++;
+        PQclear(r);
     }
 
     PQexitPipelineMode(pg);
 
-    // A mid-pipeline error leaves the transaction aborted (INERROR) —
-    // the pipeline's own COMMIT became PGRES_PIPELINE_ABORTED and never
-    // ran. Force a synchronous ROLLBACK so the next acquire of this conn
-    // finds a clean state. A HEALTHY open transaction (INTRANS) is
-    // intentionally left alone: it belongs to the caller (an external
-    // withTransaction composing an executePipeline batch) and its COMMIT
-    // arrives on a later submit. Matches the MySQL/SQLite batch contract:
-    // the caller owns the surrounding transaction.
-    PGTransactionStatusType ts = PQtransactionStatus(pg);
-    if (ts == PQTRANS_INERROR) {
+    // An error leaves the transaction aborted (INERROR). When the pipeline
+    // opened it (the connection was idle before), roll it back here: its
+    // own COMMIT was skipped. A transaction the caller already held stays
+    // theirs, aborted: rolling it back would let their next statement run
+    // in autocommit.
+    if (before == PQTRANS_IDLE && PQtransactionStatus(pg) == PQTRANS_INERROR) {
         PGresult* rb = PQexec(pg, "ROLLBACK");
         if (rb != NULL) PQclear(rb);
     }
@@ -582,9 +604,8 @@ static int64_t execute_pipeline(native_conn_t* conn,
 //
 // Mirrors `execute_single` but uses `PQsendQueryParams` so the SQL
 // and the parameter values travel separately (Extended Query
-// Protocol). The select()/PQconsumeInput()/PQisBusy() drain loop
-// is identical — libpq's notify-when-result-ready semantics do not
-// depend on which Send* primitive dispatched the query.
+// Protocol). The drain is the same too: `drain_into_chain`, keeping
+// the head and the first error, before the worker posts.
 
 static int64_t execute_single_params(native_conn_t* conn,
                                      const char* sql,
@@ -609,6 +630,8 @@ static int64_t execute_single_params(native_conn_t* conn,
         types_oid = (Oid*)param_types;
     }
 
+    native_pool_free_result_chain(conn);
+
     if (PQsendQueryParams(pg,
                           sql,
                           n_params,
@@ -631,38 +654,15 @@ static int64_t execute_single_params(native_conn_t* conn,
         return WORKER_PORT_ABORTED;
     }
 
-    while (1) {
-        if (atomic_load(&conn->shutdown_requested)) {
-            issue_cancel(pg);
-            return WORKER_PORT_ABORTED;
-        }
-
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sock, &rfds);
-
-        struct timeval tv;
-        if (!next_select_tv(&tv, has_deadline, &deadline)) {
-            // Cancel and drain, so the slot is usable again (k101).
-            cancel_and_drain(conn, pg, sock, 0);
-            return WORKER_PORT_ABORTED;
-        }
-
-        int rc = select(sock + 1, &rfds, NULL, NULL, &tv);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            atomic_store(&conn->health, CONN_HEALTH_LOST);  // libpq busy
-            return WORKER_PORT_ABORTED;
-        }
-        if (rc == 0) continue;
-        if (PQconsumeInput(pg) == 0) {
-            atomic_store(&conn->health, CONN_HEALTH_LOST);  // libpq busy
-            return WORKER_PORT_ABORTED;
-        }
-        if (!PQisBusy(pg)) {
-            return WORKER_PORT_OK;
-        }
-    }
+    // Drain every result on the worker before posting, as execute_single
+    // does since 2026-11-04. It used to post OK as soon as the first result
+    // was complete (`!PQisBusy`) and leave the rest to the Dart side, which
+    // waited for the ReadyForQuery in a blocking `PQgetResult` on the
+    // isolate's thread, outside the deadline that `native_pool.h` promises
+    // covers every result. And a COPY reached the Dart decoder as a result
+    // and broke there, handing the slot back still in COPY; drain_into_chain
+    // resets the slot and reports CONN_LOST instead.
+    return drain_into_chain(conn, pg, sock, has_deadline, &deadline, 1);
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -672,7 +672,7 @@ static int64_t execute_single_params(native_conn_t* conn,
 // Runs N read statements in ONE round-trip via the Simple Query
 // Protocol (statements joined with `;`, one `PQsendQuery`) and
 // PRESERVES every result set, unlike `execute_pipeline` which
-// discards them. All results are drained into the per-conn chain
+// keeps only the first error. All results are drained into the per-conn chain
 // (native_pool_chain_append) BEFORE the worker posts OK, so the Dart
 // side never touches a blocking `PQgetResult` — it just dequeues the
 // already-materialised chain via `poll_result`.
@@ -755,8 +755,8 @@ static int64_t execute_multi_read(native_conn_t* conn,
 // On deadline expiry the worker cancels and keeps draining to the Sync
 // for up to PREFIXED_CANCEL_GRACE_MS: a conn left in pipeline mode
 // would refuse the caller's ROLLBACK. If the Sync never arrives the
-// slot is flagged for reset. No ROLLBACK here, unlike
-// `execute_pipeline`: the transaction the prefix opened belongs to the
+// slot is flagged for reset. No ROLLBACK here, even
+// when the connection was idle: the transaction the prefix opened belongs to the
 // caller, as with the fused BEGIN of the simple path. The grace window is
 // PREFIXED_CANCEL_GRACE_MS (defined above, shared by every path).
 
@@ -827,6 +827,7 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
 
     int cancelled = (status != WORKER_PORT_OK);
     int synced = 0;
+    int copy_hit = 0;
     while (!synced) {
         if (atomic_load(&conn->shutdown_requested)) {
             issue_cancel(pg);
@@ -867,7 +868,19 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
         // Not busy → one result. NULL separates the queued statements.
         PGresult* r = PQgetResult(pg);
         if (r == NULL) continue;
-        if (PQresultStatus(r) == PGRES_PIPELINE_SYNC) {
+        ExecStatusType st = PQresultStatus(r);
+        if (st == PGRES_COPY_OUT || st == PGRES_COPY_IN ||
+            st == PGRES_COPY_BOTH) {
+            // COPY is not supported here. In a COPY state libpq hands back
+            // a fresh PGRES_COPY_* result on every PQgetResult, never NULL
+            // nor the Sync, with PQisBusy false: this loop would spin past
+            // the deadline, appending a result to the chain on every pass.
+            // Reconnect below, as cached_pipeline does.
+            PQclear(r);
+            copy_hit = 1;
+            break;
+        }
+        if (st == PGRES_PIPELINE_SYNC) {
             PQclear(r);
             synced = 1;
         } else if (status != WORKER_PORT_OK
@@ -875,6 +888,18 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
             PQclear(r);
             status = WORKER_PORT_ABORTED;
         }
+    }
+
+    if (copy_hit) {
+        // Reconnect now rather than flag the slot for later, for the reason
+        // given in drain_into_chain: a deferred reset could leave the
+        // backend in COPY, holding its locks and transaction. No
+        // PQexitPipelineMode: it fails in COPY, and the reset drops the
+        // session anyway.
+        native_pool_free_result_chain(conn);
+        atomic_store(&conn->health, CONN_HEALTH_LOST);
+        native_pool_worker_reset(conn);
+        return WORKER_PORT_CONN_LOST;
     }
 
     if (!synced || PQexitPipelineMode(pg) == 0) {
@@ -1240,6 +1265,7 @@ static int64_t cached_pipeline(native_conn_t* conn,
     }
 
     int cancelled = (status != WORKER_PORT_OK);
+    int copy_hit = 0;
     int syncs = 0;
     int32_t ki = 0;
     while (syncs < expected_syncs) {
@@ -1282,6 +1308,17 @@ static int64_t cached_pipeline(native_conn_t* conn,
         PGresult* r = PQgetResult(pg);
         if (r == NULL) continue;  // separator between queued statements
         ExecStatusType st = PQresultStatus(r);
+        if (st == PGRES_COPY_OUT || st == PGRES_COPY_IN ||
+            st == PGRES_COPY_BOTH) {
+            // COPY is not supported here. In a COPY state libpq hands back
+            // a fresh PGRES_COPY_* result on every PQgetResult, never NULL
+            // nor the Sync, with PQisBusy false: this loop would spin past
+            // the deadline holding the slot. Reconnect below, as
+            // drain_into_chain does.
+            PQclear(r);
+            copy_hit = 1;
+            break;
+        }
         if (st == PGRES_PIPELINE_SYNC) {
             PQclear(r);
             syncs++;
@@ -1331,6 +1368,19 @@ static int64_t cached_pipeline(native_conn_t* conn,
     }
     CP_FREE();
 #undef CP_FREE
+
+    if (copy_hit) {
+        // Reconnect now rather than flag the slot for later, for the reason
+        // given in drain_into_chain: a deferred reset could leave the
+        // backend in COPY, holding its locks and transaction. The new
+        // session has none of this batch's statements, so nothing prepared
+        // here may reach the cache (execute_batch inserts on prepared_ok).
+        for (int32_t i = 0; i < n_items; i++) items[i].prepared_ok = 0;
+        native_pool_free_result_chain(conn);
+        atomic_store(&conn->health, CONN_HEALTH_LOST);
+        native_pool_worker_reset(conn);
+        return WORKER_PORT_CONN_LOST;
+    }
 
     if (syncs < expected_syncs || PQexitPipelineMode(pg) == 0) {
         // Still in pipeline mode: flag the slot for reset, as

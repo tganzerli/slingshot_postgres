@@ -69,7 +69,11 @@
 //   8 → `pool_submit_batch`: N Extended queries, each with its own params,
 //       in one pipeline under one Sync, through the statement cache when
 //       asked; one result per query. 2026-11-16. Existing symbols unchanged.
-#define NATIVE_DB_ABI_VERSION_MINOR 8
+//   9 → `pool_take_pipeline_error`: the first failed statement of a pipeline,
+//       which the worker used to discard; the worker also rolls back only a
+//       transaction the pipeline itself opened. 2026-12-08. Existing symbols
+//       unchanged.
+#define NATIVE_DB_ABI_VERSION_MINOR 9
 
 #ifdef __cplusplus
 extern "C" {

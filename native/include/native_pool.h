@@ -179,13 +179,20 @@ int pool_submit_query(
     int64_t timeout_ms
 );
 
+/// ABI MINOR 9 — the first failed statement of the last
+/// `pool_submit_pipeline` on `conn`, or NULL. Call it after the port
+/// reported OK and before the next submit. The caller owns the result and
+/// releases it with `clear_result`. `index_out` receives the statement's
+/// position; an error raised at the Sync reports the last one.
+PGresult* pool_take_pipeline_error(native_conn_t* conn, int32_t* index_out);
+
 /// Submits N statements in libpq pipeline mode to `conn`'s worker.
 ///
 /// Same delivery contract as `pool_submit_query`. The worker enters
 /// pipeline mode (`PQenterPipelineMode`), sends every statement via
 /// `PQsendQueryParams` (parameterless, text format), syncs
-/// (`PQpipelineSync`), drains `query_count + 1` PGresults (one per
-/// query plus the sync sentinel), and finally exits pipeline mode.
+/// (`PQpipelineSync`), drains every PGresult up to the Sync, keeping the
+/// first error (`pool_take_pipeline_error`), and exits pipeline mode.
 ///
 /// Returns 1 on dispatch success, 0 if the slot is occupied,
 /// `query_count <= 0`, or pipeline setup failed.
@@ -287,7 +294,7 @@ int pool_submit_query_params(
 ///     `PGRES_PIPELINE_ABORTED` (11); the query never runs.
 ///   * query fails → prefix result OK, query result an error. An
 ///     explicit transaction opened by the prefix stays open and aborted;
-///     unlike `pool_submit_pipeline`, the worker does NOT roll it back —
+///     as in `pool_submit_pipeline`, the worker does NOT roll it back —
 ///     the transaction belongs to the caller.
 ///   * timeout → the worker cancels and keeps draining to the Sync
 ///     marker (bounded grace) so the conn never stays in pipeline mode,
@@ -475,7 +482,7 @@ int pool_conn_transaction_status(native_conn_t* conn);
 /// ABI MINOR 2 (2026-07-28) — additive, non-breaking. This is the
 /// Postgres materialisation of the multi-read lever already
 /// shipped for MySQL/SQLite. Unlike `pool_submit_pipeline` (which
-/// drains and discards every PGresult, for bulk DML), the worker here
+/// keeps only the first error, for bulk DML), the worker here
 /// drains ALL results into a per-conn FIFO chain BEFORE posting the
 /// notification, then `poll_result` dequeues them in statement order.
 /// Draining fully on the worker side keeps the Dart isolate off any

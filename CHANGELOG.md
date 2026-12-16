@@ -4,6 +4,42 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.0
+
+### Added
+
+- pgvector `vector`: `Param.vector(values)` and `row.getVector(col)`, in text and binary results. `row[col]` still
+  returns raw bytes for the type. No change to the native library.
+- pgvector `halfvec` and `sparsevec`, the same way: `Param.halfvec(values)` with `row.getHalfVector(col)`, and
+  `Param.sparsevec(value)` with `row.getSparseVector(col)`. New value type `PgSparseVector` (0-based indices).
+- `Param.bit(bits)` and `Param.varbit(bits)`, from a `String` of `0` and `1`.
+
+### Changed
+
+- `bit` and `varbit` columns decode to a `String` of `0` and `1` (`row[col]`, `toMap()`), in text and binary
+  results. They used to come back as raw bytes.
+
+### Fixed
+
+- A failed statement in `executePipeline` or `withPipelinedTransaction` was not reported, and the worker rolled back
+  the caller's transaction, so the statements that followed ran in autocommit. It now throws `QueryFailedException`
+  with the statement and the server's message, and the caller's transaction stays aborted until their `ROLLBACK`.
+  A `COPY` inside a pipeline drops the session (`ConnectionLostException`). Needs the native library at ABI 2.9.
+- A first statement that never reached the server (a parameter that fails to encode, or a refused submit) dropped the
+  deferred `BEGIN`: the statements that followed ran in autocommit and `rollback()` undid nothing. It now stays
+  pending, and so does a deferred session reset that was to ride on that same request.
+- A `COPY` sent through `executeBatch`, or through `execute` with parameters when `statementCacheSize` > 0, left the
+  worker spinning at full CPU past the timeout, with the connection never handed back and the backend held in
+  `COPY`. On these two paths it now throws `ConnectionLostException` at once and the slot reconnects, as the Simple
+  path already did. `COPY` stays unsupported.
+- The same `COPY` through `execute` with parameters or `binaryResult: true` and the statement cache off broke in the
+  result decoder and handed the connection back still in `COPY`; with a deferred `BEGIN` or a pending session reset
+  it hung the worker past the timeout. It now throws `ConnectionLostException` and the slot reconnects at once. On
+  that uncached path the worker also drains the whole result before replying, so the timeout covers the reply up to
+  `ReadyForQuery`, as `pool_submit_query_params` documents, instead of stopping at the first result. A link that
+  dies after the result is complete is now handled as on the Simple path: `QueryFailedException` with the
+  connection error, instead of the abort (`QueryTimeoutException` when a timeout is set) it raised before.
+
 ## 0.1.18
 
 ### Added

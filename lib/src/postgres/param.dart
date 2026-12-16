@@ -23,6 +23,9 @@ import 'package:ffi/ffi.dart';
 import 'package:meta/meta.dart';
 
 import '../decoder/postgres_oids.dart';
+import '../decoder/postgres_bit.dart';
+import '../decoder/postgres_sparse_vector.dart';
+import '../decoder/postgres_vector.dart';
 
 /// SQL statement bundled with its bound parameters.
 ///
@@ -151,6 +154,43 @@ sealed class Param {
   /// server can infer the right type at parse time (e.g. for
   /// `WHERE col = $1` predicates).
   const factory Param.nullValue(int oid) = _ParamNull;
+
+  /// pgvector `vector` (binary, OID 0).
+  ///
+  /// The type belongs to an extension, so its OID differs per database:
+  /// the parameter goes untyped and the server takes the type from where
+  /// it is used (`INSERT` into a `vector` column, `embedding <-> $1`).
+  /// Where nothing gives the type, write `$1::vector`. Against a `bytea`
+  /// target the binary form is stored as plain bytes, with no error.
+  ///
+  /// Components are narrowed to `float4`. Throws [ArgumentError] at
+  /// [encode] time for an empty list, more than 16000 dimensions, or a
+  /// component that is not finite as a `float4`.
+  const factory Param.vector(List<double> values) = _ParamVector;
+
+  /// pgvector `halfvec` (binary, OID 0). Untyped like [Param.vector];
+  /// write `$1::halfvec` where nothing gives the type.
+  ///
+  /// Components are narrowed to half precision, rounding to nearest even.
+  /// Throws [ArgumentError] at [encode] time for an empty list, more than
+  /// 16000 dimensions, or a component that is not finite as a half (NaN,
+  /// infinity, magnitude that rounds past 65504).
+  const factory Param.halfvec(List<double> values) = _ParamHalfVector;
+
+  /// pgvector `sparsevec` (binary, OID 0). Untyped like [Param.vector];
+  /// write `$1::sparsevec` where nothing gives the type. [value] is checked
+  /// when it is built (see [PgSparseVector]).
+  const factory Param.sparsevec(PgSparseVector value) = _ParamSparseVector;
+
+  /// `bit(n)` (binary, OID 1560) from a `String` of `0` and `1`. The server
+  /// checks the length against `n` and answers with its own error (SQLSTATE
+  /// 22026) when they differ. Throws [ArgumentError] at [encode] time for
+  /// any other character.
+  const factory Param.bit(String bits) = _ParamBit;
+
+  /// `varbit` (binary, OID 1562) from a `String` of `0` and `1`; may be
+  /// empty. Throws [ArgumentError] at [encode] time for any other character.
+  const factory Param.varbit(String bits) = _ParamVarbit;
 
   // ── One-dimensional arrays (2026-11-15) ──
   //
@@ -479,6 +519,61 @@ final class _ParamNull extends Param {
   int get format => 0;
   @override
   Uint8List? encode() => null;
+}
+
+final class _ParamVector extends Param {
+  final List<double> values;
+  const _ParamVector(this.values);
+  @override
+  int get oid => 0;
+  @override
+  int get format => 1;
+  @override
+  Uint8List encode() => encodeVectorBinary(values);
+}
+
+final class _ParamHalfVector extends Param {
+  final List<double> values;
+  const _ParamHalfVector(this.values);
+  @override
+  int get oid => 0;
+  @override
+  int get format => 1;
+  @override
+  Uint8List encode() => encodeHalfVectorBinary(values);
+}
+
+final class _ParamSparseVector extends Param {
+  final PgSparseVector value;
+  const _ParamSparseVector(this.value);
+  @override
+  int get oid => 0;
+  @override
+  int get format => 1;
+  @override
+  Uint8List encode() => encodeSparseVectorBinary(value);
+}
+
+final class _ParamBit extends Param {
+  final String bits;
+  const _ParamBit(this.bits);
+  @override
+  int get oid => PostgresOid.bit;
+  @override
+  int get format => 1;
+  @override
+  Uint8List encode() => encodeBitStringBinary(bits, 'bits');
+}
+
+final class _ParamVarbit extends Param {
+  final String bits;
+  const _ParamVarbit(this.bits);
+  @override
+  int get oid => PostgresOid.varbit;
+  @override
+  int get format => 1;
+  @override
+  Uint8List encode() => encodeBitStringBinary(bits, 'bits');
 }
 
 // ─────────────── Arrays ───────────────

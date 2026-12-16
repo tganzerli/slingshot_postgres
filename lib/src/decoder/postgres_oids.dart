@@ -72,6 +72,14 @@ abstract final class PostgresOid {
   /// `timestamp` (without time zone)
   static const int timestamp = 1114;
 
+  /// `bit(n)` (fixed-length bit string). Text: `0101`; binary: `int32` bit
+  /// count, then the bits packed most significant first. Decoded as a
+  /// `String` of `0` and `1` in both formats.
+  static const int bit = 1560;
+
+  /// `varbit` / `bit varying(n)`. Same wire forms and decoding as [bit].
+  static const int varbit = 1562;
+
   /// `timestamptz` (with time zone)
   static const int timestamptz = 1184;
 

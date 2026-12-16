@@ -92,6 +92,9 @@ Future<T> withTransactionOn<T>(
 /// On any failure (libpq dispatch error, mid-pipeline error,
 /// timeout), the entire pipeline aborts and propagates the exception.
 ///
+/// A failed statement, the `COMMIT` included, throws `QueryFailedException`
+/// and nothing is persisted (ABI MINOR 9; older libraries return normally).
+///
 /// Added in ABI MAJOR 1 MINOR 1.
 @experimental
 Future<void> withPipelinedTransaction(

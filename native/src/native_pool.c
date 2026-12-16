@@ -146,6 +146,8 @@ static int init_conn(native_conn_t* conn,
     conn->batch_cached = 0;
     conn->n_prefix = 0;
     conn->sql = NULL;
+    conn->pipeline_error = NULL;
+    conn->pipeline_error_index = 0;
     conn->sql_count = 0;
     conn->n_params = 0;
     conn->param_types = NULL;
@@ -208,6 +210,7 @@ static void teardown_conn(native_conn_t* conn) {
     pthread_join(conn->worker, NULL);
     native_pool_free_slot_payload(conn);
     native_pool_free_result_chain(conn);
+    PQclear(conn->pipeline_error);
     stmt_cache_free(&conn->stmts);
     pthread_cond_destroy(&conn->slot_cond);
     pthread_mutex_destroy(&conn->slot_mutex);
@@ -833,6 +836,17 @@ void pool_set_statement_cache_capacity(native_pool_t* pool,
     if (pool == NULL) return;
     if (capacity < 0) capacity = 0;
     atomic_store(&pool->stmt_capacity, capacity);
+}
+
+// ABI MINOR 9. See `native_pool.h` for the contract.
+PGresult* pool_take_pipeline_error(native_conn_t* conn, int32_t* index_out) {
+    if (conn == NULL) return NULL;
+    PGresult* error = conn->pipeline_error;
+    conn->pipeline_error = NULL;
+    if (error != NULL && index_out != NULL) {
+        *index_out = conn->pipeline_error_index;
+    }
+    return error;
 }
 
 // ABI MINOR 6. See `native_pool.h` for the contract.

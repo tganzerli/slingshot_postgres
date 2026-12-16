@@ -63,6 +63,7 @@ export 'src/pool/postgres_connection_pool.dart'
 export 'src/decoder/postgres_result_row.dart'
     show PostgresResultRow, PostgresResultSet;
 export 'src/decoder/postgres_numeric.dart' show PostgresNumeric;
+export 'src/decoder/postgres_sparse_vector.dart' show PgSparseVector;
 export 'src/decoder/postgres_type.dart' show PostgresType;
 export 'src/decoder/postgres_oids.dart' show PostgresOid;
 

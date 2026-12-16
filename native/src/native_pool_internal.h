@@ -81,6 +81,12 @@ struct native_conn {
     pg_result_node_t* chain_head;
     pg_result_node_t* chain_tail;
 
+    // ── First error of the last pipeline (ABI MINOR 9) ──
+    // Same hand-over as the chain above: written by the worker before the
+    // post, taken by Dart (`pool_take_pipeline_error`) after it.
+    PGresult* pipeline_error;
+    int32_t pipeline_error_index;
+
     // ── Shutdown flag (atomic; read in worker loop) ──
     _Atomic int shutdown_requested;
 

@@ -245,8 +245,8 @@ class NativeConn {
   }
 
   /// Submits N queries in libpq pipeline mode. v1 limitation: result
-  /// rows are not surfaced — the worker drains and discards every
-  /// PGresult. Best for bulk DML.
+  /// rows are not surfaced — the worker keeps only the first error.
+  /// Best for bulk DML.
   ///
   /// Returns one of [WorkerPortCode.ok] / [WorkerPortCode.aborted].
   Future<int> submitPipeline(List<String> queries,

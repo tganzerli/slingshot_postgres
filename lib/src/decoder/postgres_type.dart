@@ -56,7 +56,9 @@ PostgresType postgresTypeFromOid(int oid) => switch (oid) {
       PostgresOid.char ||
       PostgresOid.tsvector ||
       PostgresOid.tsquery ||
-      PostgresOid.regconfig =>
+      PostgresOid.regconfig ||
+      PostgresOid.bit ||
+      PostgresOid.varbit =>
         PostgresType.text,
       PostgresOid.json => PostgresType.json,
       PostgresOid.jsonb => PostgresType.jsonb,

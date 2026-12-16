@@ -11,11 +11,14 @@
 library;
 
 import 'dart:ffi' as ffi;
+import 'dart:typed_data';
 
 import '../bindings/postgres_binding.dart';
 import 'postgres_decode_plan.dart';
 import 'postgres_numeric.dart';
+import 'postgres_sparse_vector.dart';
 import 'postgres_type.dart';
+import 'postgres_vector.dart';
 
 /// Internal handle passed to the Finalizer to free a `PGresult`.
 class _PgResultHandle {
@@ -209,6 +212,10 @@ class PostgresResultSet {
 /// [PostgresResultSet.release] has run, reading a cell throws a
 /// [StateError].
 class PostgresResultRow {
+  /// First OID handed to objects created in a database; extension types are
+  /// at or above it.
+  static const int _firstNormalOid = 16384;
+
   final PostgresResultSet _set;
   final int _index;
 
@@ -265,6 +272,51 @@ class PostgresResultRow {
   /// without a decoder are an owned `Uint8List` copy, valid after the
   /// result set is released. Other types return their decoded value.
   Object? getBytes(Object key) => this[key];
+
+  /// Cell of a pgvector `vector` column; `null` on SQL NULL.
+  ///
+  /// `row[col]` and [toMap] keep returning the raw bytes: the extension's
+  /// OID differs per database, so this accessor is how the caller says what
+  /// the column holds. Do not use it on other extension types. Throws
+  /// [ArgumentError] for a built-in column type or for bytes that are not a
+  /// `vector`, and [StateError] once the parent set has been released.
+  Float32List? getVector(Object key) {
+    final bytes = _extensionBytes(key, 'vector');
+    if (bytes == null) return null;
+    return _set.binary ? decodeVectorBinary(bytes) : decodeVectorText(bytes);
+  }
+
+  /// Cell of a pgvector `halfvec` column, widened to float4; `null` on SQL
+  /// NULL. Same contract as [getVector].
+  Float32List? getHalfVector(Object key) {
+    final bytes = _extensionBytes(key, 'halfvec');
+    if (bytes == null) return null;
+    return _set.binary
+        ? decodeHalfVectorBinary(bytes)
+        : decodeHalfVectorText(bytes);
+  }
+
+  /// Cell of a pgvector `sparsevec` column; `null` on SQL NULL. Same
+  /// contract as [getVector].
+  PgSparseVector? getSparseVector(Object key) {
+    final bytes = _extensionBytes(key, 'sparsevec');
+    if (bytes == null) return null;
+    return _set.binary
+        ? decodeSparseVectorBinary(bytes)
+        : decodeSparseVectorText(bytes);
+  }
+
+  /// The raw bytes of an extension-typed cell, or `null` on SQL NULL.
+  /// Throws [ArgumentError] when the column has a built-in type.
+  Uint8List? _extensionBytes(Object key, String typeName) {
+    final value = this[key];
+    final oid = _set.columnOids[_set._resolve(key)];
+    if (oid < _firstNormalOid) {
+      throw ArgumentError.value(
+          key, 'key', 'column has built-in type OID $oid, not $typeName');
+    }
+    return value as Uint8List?;
+  }
 
   /// Materialises the row as a `Map<String, Object?>` (eager decode of
   /// all columns). Convenient for debugging or returning JSON-friendly

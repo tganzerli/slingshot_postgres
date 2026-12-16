@@ -14,6 +14,7 @@ import 'dart:convert' show utf8, jsonDecode;
 import 'dart:ffi' as ffi;
 import 'dart:typed_data';
 
+import 'postgres_bit.dart';
 import 'postgres_numeric.dart';
 import 'postgres_oids.dart';
 import 'postgres_text_search.dart';
@@ -42,8 +43,9 @@ const int _postgresEpochUnixMicros = 946684800 * 1000000;
 ///   - `int` for OIDs int2/int4/int8
 ///   - `double` for OIDs float4/float8
 ///   - [PostgresNumeric] for numeric — exact; `getDouble` converts
-///   - `String` for OIDs text/varchar/bpchar/name/"char" and the text
+///   - `String` for OIDs text/varchar/bpchar/name/"char", the text
 ///     search types tsvector/tsquery/regconfig (the server's text form)
+///     and bit/varbit (`0` and `1`)
 ///   - `dynamic` (Map/List/etc) for json/jsonb (via [jsonDecode])
 ///   - `Uint8List` for bytea (decoded from `\x<hex>` text format) and
 ///     for unknown OIDs (returned as-is)
@@ -76,6 +78,7 @@ Object decodeByOid(Uint8List bytes, int oid) {
     // bytes with the high bit set as `\ooo`. Older servers send the raw
     // byte, which comes back here as a Latin-1 character.
     PostgresOid.char => _asciiString(bytes),
+    PostgresOid.bit || PostgresOid.varbit => _asciiString(bytes),
     PostgresOid.json ||
     PostgresOid.jsonb =>
       jsonDecode(utf8.decode(bytes)) as Object,
@@ -262,6 +265,8 @@ PostgresType decodedTypeForOid(int oid) => postgresTypeFromOid(oid);
 ///     `String`.
 ///   - `regconfig` (OID 3734): the binary form is only the configuration
 ///     OID, returned as a decimal `String` (text mode returns the name).
+///   - `bit` / `varbit` (OIDs 1560 / 1562): bit count and packed bits,
+///     expanded to the same `String` of `0` and `1` text mode returns.
 ///   - Unknown OIDs: returned as raw [Uint8List] (zero-copy view).
 Object decodeByOidBinary(Uint8List bytes, int oid) {
   return switch (oid) {
@@ -279,6 +284,7 @@ Object decodeByOidBinary(Uint8List bytes, int oid) {
     PostgresOid.char => _charFromByte(bytes),
     PostgresOid.tsvector => tsvectorFromBinary(bytes),
     PostgresOid.tsquery => tsqueryFromBinary(bytes),
+    PostgresOid.bit || PostgresOid.varbit => bitStringFromBinary(bytes),
     // The binary form is only the OID; the name needs a catalog lookup the
     // decoder cannot do. Decimal is also valid `regconfig` input.
     PostgresOid.regconfig =>

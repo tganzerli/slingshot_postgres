@@ -196,6 +196,28 @@ try {
 One scope at a time on a unit of work (nesting is fine, concurrent calls are not). The failure cases are in the
 documentation of `PostgresSavepoints`.
 
+### pgvector
+
+```dart
+final rs = await executor.execute(
+  r'SELECT embedding FROM item ORDER BY embedding <-> $1 LIMIT 5',
+  params: [Param.vector(query)],
+);
+final first = rs.row(0).getVector('embedding'); // Float32List?
+rs.release();
+```
+
+The parameter goes untyped, so the server takes the type from the context; where there is none, write `$1::vector`.
+`row['embedding']` and `toMap()` return the raw bytes: use `getVector`. `halfvec` and `sparsevec` work the same way:
+`Param.halfvec(values)` with `row.getHalfVector(col)` (half precision, widened to `Float32List` on read), and
+`Param.sparsevec(PgSparseVector.fromMap(dimensions, {index: value}))` with `row.getSparseVector(col)`. Sparse indices
+are 0-based, as in a Dart list.
+
+### bit and varbit
+
+`row[col]` returns a `String` of `0` and `1` for `bit(n)` and `varbit`, in text and binary results. Send them with
+`Param.bit('10101')` or `Param.varbit('10101')`; the server checks the length of a `bit(n)` column.
+
 ## Native library
 
 The package ships the native library pre-built in `lib/_native/<os>-<arch>/` for `linux-x64`, `linux-arm64`,
@@ -345,7 +367,8 @@ dart test
 ```
 
 Tests that need a database expect PostgreSQL at `localhost:5432` (`dbname=teste user=postgres password=123`)
-and skip when it, or the native library, is unavailable.
+and skip when it, or the native library, is unavailable. The `vector` tests use a PostgreSQL with pgvector at
+`localhost:5435`.
 
 ## Benchmarks and research
 
