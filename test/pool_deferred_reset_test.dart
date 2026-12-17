@@ -111,7 +111,10 @@ void main() {
       '(SELECT count(*) FROM pg_listening_channels())::text, '
       "(SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
       'AND objid = 434343 AND pid = pg_backend_pid())::text, '
-      "(SELECT count(*) FROM pg_prepared_statements))::text AS v";
+      // The connector's own named reset statements (`_rp…`, ABI MINOR 10)
+      // are not session state left by a borrower.
+      '(SELECT count(*) FROM pg_prepared_statements '
+      r"WHERE name NOT LIKE '\_rp%'))::text AS v";
   const clean = '|4MB|false|0|0|0';
 
   test('a custom reset query cannot be deferred', () async {

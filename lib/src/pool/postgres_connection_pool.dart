@@ -30,6 +30,7 @@ import 'dart:ffi' as ffi;
 
 import 'package:slingshot/slingshot.dart'
     show ConnectionLostException, QueryFailedException, TransactionStateError;
+import 'package:ffi/ffi.dart';
 import 'package:meta/meta.dart';
 
 import '../internal/postgres_shared_binding.dart';
@@ -499,7 +500,39 @@ class PostgresConnectionPool {
     if (config.statementCacheSize > 0) {
       setCapacity!(pool.ptr, config.statementCacheSize);
     }
+    if (config.deferSessionReset && config.preservePreparedStatements) {
+      try {
+        _registerNamedResetPrefix(pool);
+      } on Object {
+        pool.destroy();
+        rethrow;
+      }
+    }
     _nativePool = pool;
+  }
+
+  /// ABI MINOR 10: the deferred reset that keeps prepared statements rides
+  /// as named statements, prepared once per session, instead of a Parse of
+  /// each statement on every borrow.
+  /// A library older than MINOR 10 keeps sending them unnamed.
+  void _registerNamedResetPrefix(NativePool pool) {
+    final register = _binding.poolSetNamedPrefixes;
+    final sqls = DeferredSessionReset.namedPrefixStatements;
+    if (register == null || sqls == null) return;
+    final vec = calloc<ffi.Pointer<Utf8>>(sqls.length);
+    try {
+      for (var i = 0; i < sqls.length; i++) {
+        vec[i] = sqls[i].toNativeUtf8();
+      }
+      if (register(pool.ptr, vec, sqls.length) != 0) {
+        throw StateError('pool_set_named_prefixes refused the reset prefix');
+      }
+    } finally {
+      for (var i = 0; i < sqls.length; i++) {
+        if (vec[i] != ffi.nullptr) calloc.free(vec[i]);
+      }
+      calloc.free(vec);
+    }
   }
 
   /// Whether the executors serving borrowers use the statement cache

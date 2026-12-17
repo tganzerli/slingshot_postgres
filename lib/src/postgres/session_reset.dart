@@ -83,6 +83,24 @@ abstract final class DeferredSessionReset {
   @visibleForTesting
   static bool debugFailingPrefix = false;
 
+  /// The statements the pool registers with `pool_set_named_prefixes`
+  /// (ABI MINOR 10), so the worker sends them as named prepared statements:
+  /// the seven items of the reset that keeps prepared statements. The full
+  /// reset is never named, since its `DEALLOCATE ALL` would drop them.
+  ///
+  /// `BEGIN` and `COMMIT` stay unnamed on purpose. The worker matches the
+  /// text of every prefix, and the fused `BEGIN` of a transaction is the
+  /// same text: named, it would fail with 26000 after a caller's
+  /// `DEALLOCATE ALL`, where only the reset prefix has a recovery.
+  /// `null` with [debugUnnamedPrefix].
+  static List<String>? get namedPrefixStatements =>
+      debugUnnamedPrefix ? null : statementsPreservingPrepared;
+
+  /// Keeps the reset prefix unnamed: [namedPrefixStatements] is `null`, so
+  /// the pool registers nothing. Tests only.
+  @visibleForTesting
+  static bool debugUnnamedPrefix = false;
+
   /// Makes the standalone form of the reset that keeps prepared
   /// statements fail mid-way, inside its `BEGIN`. Tests only: the full
   /// reset's standalone `DISCARD ALL` opens no transaction to recover.

@@ -357,6 +357,37 @@ int pool_submit_query_params_prefixed_n(
 /// unnamed and closes what is left). Thread-safe. No-op on NULL.
 void pool_set_statement_cache_capacity(native_pool_t* pool, int32_t capacity);
 
+/// Most texts `pool_set_named_prefixes` accepts.
+#define POOL_MAX_NAMED_PREFIXES 16
+
+/// ABI MINOR 10 — registers parameterless statements that the worker sends
+/// as named prepared statements whenever one of them arrives as a prefix
+/// (byte-equal text) of `pool_submit_query_params_prefixed_n`,
+/// `pool_submit_query_cached` or `pool_submit_batch`.
+///
+/// The worker prepares text `i` as `_rp<generation>_<i>` the first time it
+/// sends it on a session (`Parse` in the same pipeline, its result consumed
+/// by the worker), then sends only `Bind`/`Execute`. The caller still sees
+/// one result per prefix. The worker forgets what it prepared when the
+/// session is reset, and when a named prefix fails; in that case the next
+/// preparation uses a new generation, so it never collides with a name that
+/// may still exist on the server. A caller that deallocates the session's
+/// statements (`DEALLOCATE ALL`, `DISCARD ALL`) gets that prefix's error
+/// (SQLSTATE 26000) once.
+///
+/// The match is by text, wherever the prefix stands: register only texts
+/// that are never also sent as prefixes for another purpose (the connector
+/// keeps `BEGIN`/`COMMIT` out, since a transaction's fused `BEGIN` is the
+/// same text). A text repeated within one job is parsed once.
+///
+/// Copies the texts. Call once, before the first submit; the list is read
+/// without a lock afterwards. Returns 0, or -1 on NULL arguments, `n`
+/// outside 1..POOL_MAX_NAMED_PREFIXES, a NULL text, a second call or an
+/// allocation failure.
+int32_t pool_set_named_prefixes(native_pool_t* pool,
+                                const char* const* sqls,
+                                int32_t n);
+
 /// ABI MINOR 7 — `pool_submit_query_params_prefixed_n` (with `n_prefix`
 /// allowed to be 0) whose query goes through the connection's cache of
 /// prepared statements.

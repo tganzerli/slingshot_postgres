@@ -67,4 +67,7 @@ const int kExpectedAbiMajor = 2;
 /// 8 → 9 in 2026-12-08: added `pool_take_pipeline_error`, so a failed
 /// statement of `pool_submit_pipeline` reaches Dart. Existing symbols
 /// unchanged.
-const int kExpectedAbiMinor = 9;
+/// 9 → 10 in 2026-12-15: added `pool_set_named_prefixes`, so the deferred
+/// reset that keeps prepared statements rides as named statements.
+/// Existing symbols unchanged.
+const int kExpectedAbiMinor = 10;

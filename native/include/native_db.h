@@ -73,7 +73,11 @@
 //       which the worker used to discard; the worker also rolls back only a
 //       transaction the pipeline itself opened. 2026-12-08. Existing symbols
 //       unchanged.
-#define NATIVE_DB_ABI_VERSION_MINOR 9
+//   10 → `pool_set_named_prefixes`: prefixes whose text was registered go as
+//       named prepared statements, prepared once per session; built for the
+//       deferred reset that keeps prepared statements. 2026-12-15. Existing
+//       symbols unchanged.
+#define NATIVE_DB_ABI_VERSION_MINOR 10
 
 #ifdef __cplusplus
 extern "C" {

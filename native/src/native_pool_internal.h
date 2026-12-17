@@ -107,6 +107,14 @@ struct native_conn {
     // Touched only by the worker. Mirrors the statements prepared on the
     // current server session; cleared by `native_pool_worker_reset`.
     stmt_cache_t stmts;
+
+    // ── Named prefixes (ABI MINOR 10) ──
+    // Touched only by the worker. Bit i = registered text i is prepared on
+    // the current session as `_rp<named_gen>_<i>`. Cleared by
+    // `native_pool_worker_reset` and when a named prefix fails; the failure
+    // also bumps `named_gen`, so the next Parse uses fresh names.
+    uint32_t named_ready;
+    uint32_t named_gen;
 };
 
 /// Values of `native_conn.health`.
@@ -146,6 +154,12 @@ struct native_pool {
     // `pool_set_statement_cache_capacity` and read by each worker at the
     // start of a cached job. 0 = disabled.
     _Atomic int32_t stmt_capacity;
+
+    // ABI MINOR 10: texts sent as named prefixes (`pool_set_named_prefixes`).
+    // Written once before any submit, then read-only; `n_named_prefixes`
+    // is published last.
+    char** named_prefixes;
+    _Atomic int32_t n_named_prefixes;
 };
 
 /// Worker thread entry point. Defined in `native_pool_worker.c`.

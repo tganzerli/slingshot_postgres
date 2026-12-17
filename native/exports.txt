@@ -25,6 +25,7 @@ pool_create
 pool_create_with_error
 pool_destroy
 pool_release
+pool_set_named_prefixes
 pool_set_statement_cache_capacity
 pool_take_pipeline_error
 pool_submit_batch

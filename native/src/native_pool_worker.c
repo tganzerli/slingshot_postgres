@@ -739,6 +739,111 @@ static int64_t execute_multi_read(native_conn_t* conn,
 }
 
 // ─────────────────────────────────────────────────────────────────
+// Named prefixes — ABI MINOR 10
+// ─────────────────────────────────────────────────────────────────
+//
+// A prefix whose text was registered with `pool_set_named_prefixes` goes as
+// Bind/Execute of `_rp<gen>_<i>`, preceded by its Parse when the session
+// does not have it yet. The Parse's result never reaches the chain, so the
+// caller still sees one result per prefix. What each queued statement of a
+// prefixed job is, in send order:
+//   NP_PLAIN  an unnamed prefix, or the query       → chain
+//   NP_PARSE  the Parse of a named prefix           → consumed here
+//   NP_EXEC   the Execute of a named prefix         → chain
+enum { NP_PLAIN = 0, NP_PARSE = 1, NP_EXEC = 2 };
+
+static int32_t named_prefix_index(const native_conn_t* conn, const char* sql) {
+    const struct native_pool* p = conn->pool;
+    int32_t n = atomic_load(&p->n_named_prefixes);
+    for (int32_t i = 0; i < n; i++) {
+        if (strcmp(p->named_prefixes[i], sql) == 0) return i;
+    }
+    return -1;
+}
+
+// The session may have lost the statements (the caller ran DEALLOCATE ALL)
+// or may still have some (a Parse failed after others succeeded): prepare
+// everything again, under names that cannot collide with the old ones.
+static void named_prefix_forget(native_conn_t* conn) {
+    conn->named_ready = 0;
+    conn->named_gen++;
+}
+
+// Queues prefix `sql`, named when registered, and records the kind and the
+// registered index of each statement queued at `kind[*nt]`/`idx[*nt]`, with
+// the caller's codes for the three kinds above (`codes[NP_*]`). Returns 1,
+// or 0 when libpq refused one (what was queued before it keeps its record).
+// `*queued` holds the indexes whose Parse this job already queued: a text
+// that appears twice in one job is parsed once (a second Parse of the same
+// name would fail with 42P05). If that Parse fails, every later Execute of
+// the name fails in the same aborted pipeline. Defence in depth: the
+// connector registers seven distinct texts and never repeats one in a job,
+// so no test reaches this branch; it keeps the contract for other callers.
+static int send_prefix(native_conn_t* conn, PGconn* pg, const char* sql,
+                       const unsigned char codes[3], uint32_t* queued,
+                       unsigned char* kind, int32_t* idx, int32_t* nt) {
+    int32_t i = named_prefix_index(conn, sql);
+    if (i < 0) {
+        if (PQsendQueryParams(pg, sql, 0, NULL, NULL, NULL, NULL, 0) != 1) {
+            return 0;
+        }
+        kind[*nt] = codes[NP_PLAIN];
+        idx[(*nt)++] = -1;
+        return 1;
+    }
+    char name[STMT_NAME_LEN];
+    snprintf(name, sizeof(name), "_rp%u_%d", (unsigned)conn->named_gen, (int)i);
+    if (!((conn->named_ready | *queued) & (1u << i))) {
+        if (PQsendPrepare(pg, name, sql, 0, NULL) != 1) return 0;
+        *queued |= (1u << i);
+        kind[*nt] = codes[NP_PARSE];
+        idx[(*nt)++] = i;
+    }
+    if (PQsendQueryPrepared(pg, name, 0, NULL, NULL, NULL, 0) != 1) return 0;
+    kind[*nt] = codes[NP_EXEC];
+    idx[(*nt)++] = i;
+    return 1;
+}
+
+// Bookkeeping for one result of a named prefix; returns the result to pass
+// on to the chain, or NULL when it was consumed. A Parse that succeeded
+// marks its statement ready. A failed Parse makes the session forget and
+// keeps its error in `*parse_err`, to stand in for its Execute's result
+// (aborted, which explains nothing). A failed Execute makes it forget too:
+// the usual cause is a caller that deallocated the statements (26000).
+// Forgetting does not close the names of the old generation: after a 26000
+// they are gone already; after a failed Parse, the ones that succeeded stay
+// on the session until it ends (rare, and bounded by one per index for each
+// such failure).
+static PGresult* named_prefix_result(native_conn_t* conn, int kind,
+                                     int32_t i, PGresult* r,
+                                     PGresult** parse_err) {
+    ExecStatusType st = PQresultStatus(r);
+    if (kind == NP_PARSE) {
+        if (st == PGRES_COMMAND_OK) {
+            conn->named_ready |= (1u << i);
+            PQclear(r);
+        } else if (st == PGRES_FATAL_ERROR && *parse_err == NULL) {
+            named_prefix_forget(conn);
+            *parse_err = r;
+        } else {
+            PQclear(r);
+        }
+        return NULL;
+    }
+    if (kind == NP_EXEC) {
+        if (*parse_err != NULL) {
+            PQclear(r);
+            r = *parse_err;
+            *parse_err = NULL;
+        } else if (st == PGRES_FATAL_ERROR) {
+            named_prefix_forget(conn);
+        }
+    }
+    return r;
+}
+
+// ─────────────────────────────────────────────────────────────────
 // Prefixed Extended query — ABI MINOR 5 path (N prefixes: MINOR 6)
 // ─────────────────────────────────────────────────────────────────
 //
@@ -782,31 +887,54 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
         types_oid = (Oid*)param_types;  // same width, see execute_single_params
     }
 
-    if (PQenterPipelineMode(pg) == 0) return WORKER_PORT_ABORTED;
-
-    if (PQsendQueryParams(pg, prefixes[0], 0, NULL, NULL, NULL, NULL, 0)
-            != 1) {
-        PQexitPipelineMode(pg);  // nothing queued yet
+    // ABI MINOR 10: what each queued statement is (a named prefix may take
+    // two: its Parse and its Execute), so the drain below can tell.
+    size_t cap_tags = 2 * (size_t)n_prefix + 1;
+    unsigned char* np_kind = (unsigned char*)malloc(cap_tags);
+    int32_t* np_idx = (int32_t*)malloc(cap_tags * sizeof(int32_t));
+    if (np_kind == NULL || np_idx == NULL) {
+        free(np_kind);
+        free(np_idx);
         return WORKER_PORT_ABORTED;
     }
-    // From here something is queued: always Sync and drain, so the conn
-    // leaves pipeline mode clean even if a later statement failed to queue.
+#define PP_FREE() do { free(np_kind); free(np_idx); } while (0)
+
+    if (PQenterPipelineMode(pg) == 0) {
+        PP_FREE();
+        return WORKER_PORT_ABORTED;
+    }
+
+    // Once something is queued: always Sync and drain, so the conn leaves
+    // pipeline mode clean even if a later statement failed to queue.
+    int32_t nt = 0;
+    uint32_t queued = 0;
     int64_t status = WORKER_PORT_OK;
-    for (int32_t i = 1; i < n_prefix && status == WORKER_PORT_OK; i++) {
-        if (PQsendQueryParams(pg, prefixes[i], 0, NULL, NULL, NULL, NULL, 0)
-                != 1) {
+    for (int32_t i = 0; i < n_prefix && status == WORKER_PORT_OK; i++) {
+        static const unsigned char codes[3] = {NP_PLAIN, NP_PARSE, NP_EXEC};
+        if (!send_prefix(conn, pg, prefixes[i], codes, &queued, np_kind,
+                         np_idx, &nt)) {
             status = WORKER_PORT_ABORTED;
         }
     }
-    if (status == WORKER_PORT_OK
-        && PQsendQueryParams(pg, sql, n_params, types_oid, param_values,
-                             param_lengths, param_formats, result_format)
-               != 1) {
-        status = WORKER_PORT_ABORTED;
+    if (status == WORKER_PORT_OK) {
+        if (PQsendQueryParams(pg, sql, n_params, types_oid, param_values,
+                              param_lengths, param_formats, result_format)
+                != 1) {
+            status = WORKER_PORT_ABORTED;
+        } else {
+            np_kind[nt] = NP_PLAIN;
+            np_idx[nt++] = -1;
+        }
+    }
+    if (nt == 0) {
+        PQexitPipelineMode(pg);  // nothing queued
+        PP_FREE();
+        return WORKER_PORT_ABORTED;
     }
     if (PQpipelineSync(pg) == 0) {
         PQexitPipelineMode(pg);
         atomic_store(&conn->health, CONN_HEALTH_LOST);
+        PP_FREE();
         return WORKER_PORT_ABORTED;
     }
 
@@ -822,12 +950,15 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
         PQexitPipelineMode(pg);
         atomic_store(&conn->health, CONN_HEALTH_LOST);
         native_pool_free_result_chain(conn);
+        PP_FREE();
         return WORKER_PORT_ABORTED;
     }
 
     int cancelled = (status != WORKER_PORT_OK);
     int synced = 0;
     int copy_hit = 0;
+    int32_t ki = 0;
+    PGresult* parse_err = NULL;  // a named prefix's failed Parse (MINOR 10)
     while (!synced) {
         if (atomic_load(&conn->shutdown_requested)) {
             issue_cancel(pg);
@@ -883,12 +1014,27 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
         if (st == PGRES_PIPELINE_SYNC) {
             PQclear(r);
             synced = 1;
-        } else if (status != WORKER_PORT_OK
-                   || !native_pool_chain_append(conn, r)) {
+            continue;
+        }
+        if (ki < nt) {
+            // Bookkeeping first, also on a cancelled job: a Parse that ran
+            // left its statement on the session.
+            int kind = np_kind[ki];
+            int32_t idx = np_idx[ki];
+            ki++;
+            if (kind != NP_PLAIN) {
+                r = named_prefix_result(conn, kind, idx, r, &parse_err);
+                if (r == NULL) continue;
+            }
+        }
+        if (status != WORKER_PORT_OK || !native_pool_chain_append(conn, r)) {
             PQclear(r);
             status = WORKER_PORT_ABORTED;
         }
     }
+    if (parse_err != NULL) PQclear(parse_err);
+    PP_FREE();
+#undef PP_FREE
 
     if (copy_hit) {
         // Reconnect now rather than flag the slot for later, for the reason
@@ -935,7 +1081,9 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
 // one result per prefix, then the query's (or the Prepare's error when
 // the Prepare failed). Timeout handling is that path's too.
 
-enum { K_DISCARD = 0, K_CHAIN = 1, K_PREPARE = 2, K_QUERY = 3 };
+// K_NPARSE: the Parse of a named prefix (ABI MINOR 10); its Execute is a
+// K_CHAIN whose `kitem` is the registered index (-1 for an unnamed prefix).
+enum { K_DISCARD = 0, K_CHAIN = 1, K_PREPARE = 2, K_QUERY = 3, K_NPARSE = 4 };
 
 // `PQsendClosePrepared` exists from libpq 17. Defining
 // SLINGSHOT_NO_CLOSE_PREPARED at build time forces the DEALLOCATE fallback
@@ -1144,7 +1292,8 @@ static int64_t cached_pipeline(native_conn_t* conn,
     stmt_cache_t* c = &conn->stmts;
 
     int32_t n_close = flush_pending ? c->n_pending : 0;
-    size_t cap_kinds = (size_t)n_close + (size_t)n_prefix + 2 * (size_t)n_items;
+    size_t cap_kinds = (size_t)n_close + 2 * (size_t)n_prefix
+        + 2 * (size_t)n_items;
     unsigned char* kinds = (unsigned char*)malloc(cap_kinds);
     int32_t* kitem = (int32_t*)malloc(cap_kinds * sizeof(int32_t));
     if (kinds == NULL || kitem == NULL) {
@@ -1199,13 +1348,12 @@ static int64_t cached_pipeline(native_conn_t* conn,
 
     // Segment 2 — prefixes, then per item: Prepare on a miss, the query.
     int32_t seg2_start = nk;
+    uint32_t nqueued = 0;
     for (int32_t i = 0; i < n_prefix && status == WORKER_PORT_OK; i++) {
-        if (PQsendQueryParams(pg, prefixes[i], 0, NULL, NULL, NULL, NULL, 0)
-                != 1) {
+        static const unsigned char codes[3] = {K_CHAIN, K_NPARSE, K_CHAIN};
+        if (!send_prefix(conn, pg, prefixes[i], codes, &nqueued, kinds, kitem,
+                         &nk)) {
             status = WORKER_PORT_ABORTED;
-        } else {
-            kitem[nk] = -1;
-            kinds[nk++] = K_CHAIN;
         }
     }
     for (int32_t i = 0; i < n_items && status == WORKER_PORT_OK; i++) {
@@ -1268,6 +1416,7 @@ static int64_t cached_pipeline(native_conn_t* conn,
     int copy_hit = 0;
     int syncs = 0;
     int32_t ki = 0;
+    PGresult* nparse_err = NULL;  // a named prefix's failed Parse (MINOR 10)
     while (syncs < expected_syncs) {
         if (atomic_load(&conn->shutdown_requested)) {
             issue_cancel(pg);
@@ -1331,6 +1480,13 @@ static int64_t cached_pipeline(native_conn_t* conn,
         int kind = kinds[ki];
         int32_t idx = kitem[ki];
         ki++;
+        if (kind == K_NPARSE || (kind == K_CHAIN && idx >= 0)) {
+            r = named_prefix_result(conn,
+                                    kind == K_NPARSE ? NP_PARSE : NP_EXEC,
+                                    idx, r, &nparse_err);
+            if (r == NULL) continue;
+            st = PQresultStatus(r);
+        }
         if (kind == K_PREPARE) {
             // Recorded even on a cancelled job: the statement exists.
             batch_item_t* it = &items[idx];
@@ -1366,6 +1522,7 @@ static int64_t cached_pipeline(native_conn_t* conn,
             items[i].prep_err = NULL;
         }
     }
+    if (nparse_err != NULL) PQclear(nparse_err);
     CP_FREE();
 #undef CP_FREE
 
@@ -1624,6 +1781,7 @@ int native_pool_worker_reset(native_conn_t* conn) {
     // ABI MINOR 7: the server session — and every statement prepared on
     // it — is gone from here on, whether or not the reset succeeds.
     stmt_cache_clear(&conn->stmts);
+    conn->named_ready = 0;  // ABI MINOR 10: the named prefixes too
 
     if (PQresetStart(pg) == 0) {
         // Could not even begin — the conn stays marked LOST and the

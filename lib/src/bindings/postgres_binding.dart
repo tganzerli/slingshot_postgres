@@ -235,6 +235,11 @@ typedef _PoolSetStatementCacheCapacityNative = ffi.Void Function(
     ffi.Pointer<ffi.Void>, ffi.Int32);
 typedef _PoolSetStatementCacheCapacityDart = void Function(
     ffi.Pointer<ffi.Void>, int);
+// ── ABI MINOR 10 (2026-12-15): prefixes sent as named statements ──
+typedef _PoolSetNamedPrefixesNative = ffi.Int32 Function(
+    ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Pointer<Utf8>>, ffi.Int32);
+typedef _PoolSetNamedPrefixesDart = int Function(
+    ffi.Pointer<ffi.Void>, ffi.Pointer<ffi.Pointer<Utf8>>, int);
 // ── ABI MINOR 8 (2026-11-16): batch of Extended queries ──
 typedef _PoolSubmitBatchNative = ffi.Int32 Function(
     ffi.Pointer<ffi.Void>, // conn
@@ -564,6 +569,13 @@ class PostgresBinding {
   final void Function(ffi.Pointer<ffi.Void> pool, int capacity)?
       poolSetStatementCacheCapacity;
 
+  /// ABI MINOR 10: registers the prefix texts the worker sends as named
+  /// prepared statements, prepared once per session (`native_pool.h`).
+  /// Call once, before the first submit; 0 on success, -1 otherwise.
+  /// `null` before MINOR 10.
+  final int Function(ffi.Pointer<ffi.Void> pool,
+      ffi.Pointer<ffi.Pointer<Utf8>> sqls, int n)? poolSetNamedPrefixes;
+
   /// ABI MINOR 7: the SQLSTATE of a result, or `nullptr` when it has
   /// none. Pointer valid until [clearResult]; DO NOT free. `null` before
   /// MINOR 7.
@@ -680,6 +692,7 @@ class PostgresBinding {
     this.poolConnTransactionStatus,
     this.poolSubmitQueryCached,
     this.poolSetStatementCacheCapacity,
+    this.poolSetNamedPrefixes,
     this.getErrorSqlstate,
     this.poolTakePipelineError,
     this.poolSubmitBatch,
@@ -757,6 +770,11 @@ class PostgresBinding {
       poolSubmitBatch: lib.providesSymbol('pool_submit_batch')
           ? lib.lookupFunction<_PoolSubmitBatchNative, _PoolSubmitBatchDart>(
               'pool_submit_batch')
+          : null,
+      // Looked up only if present, so a MINOR 9 library still loads.
+      poolSetNamedPrefixes: lib.providesSymbol('pool_set_named_prefixes')
+          ? lib.lookupFunction<_PoolSetNamedPrefixesNative,
+              _PoolSetNamedPrefixesDart>('pool_set_named_prefixes')
           : null,
       // Looked up only if present, so a MINOR 8 library still loads.
       poolTakePipelineError: lib.providesSymbol('pool_take_pipeline_error')

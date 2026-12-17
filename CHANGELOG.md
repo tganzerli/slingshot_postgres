@@ -4,6 +4,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.1
+
+### Changed
+
+- With `deferSessionReset` and `preservePreparedStatements`, the session reset that rides the first Extended
+  statement of a borrow is sent as named prepared statements (`_rp…`), prepared once per session, instead of being
+  parsed again on every borrow. They show up in `pg_prepared_statements`. Native library ABI MINOR 10
+  (`pool_set_named_prefixes`); an older library keeps the reset unnamed.
+
 ## 0.2.0
 
 ### Added

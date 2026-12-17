@@ -256,6 +256,7 @@ native_pool_t* pool_create_with_error(const char* conninfo,
     pool->default_acquire_timeout_ms = acquire_timeout_ms;
     atomic_init(&pool->shutting_down, 0);
     atomic_init(&pool->stmt_capacity, 0);
+    atomic_init(&pool->n_named_prefixes, 0);
 
     if (pool->conninfo == NULL ||
         pthread_mutex_init(&pool->mutex, NULL) != 0) {
@@ -336,6 +337,11 @@ void pool_destroy(native_pool_t* pool) {
     pthread_cond_destroy(&pool->free_cond);
     pthread_mutex_destroy(&pool->mutex);
     free(pool->conninfo);
+    if (pool->named_prefixes != NULL) {
+        int32_t n = atomic_load(&pool->n_named_prefixes);
+        for (int32_t i = 0; i < n; i++) free(pool->named_prefixes[i]);
+        free(pool->named_prefixes);
+    }
     free(pool);
 }
 
@@ -836,6 +842,28 @@ void pool_set_statement_cache_capacity(native_pool_t* pool,
     if (pool == NULL) return;
     if (capacity < 0) capacity = 0;
     atomic_store(&pool->stmt_capacity, capacity);
+}
+
+// ABI MINOR 10. See `native_pool.h` for the contract.
+int32_t pool_set_named_prefixes(native_pool_t* pool,
+                                const char* const* sqls,
+                                int32_t n) {
+    if (pool == NULL || sqls == NULL || n < 1 || n > POOL_MAX_NAMED_PREFIXES
+        || pool->named_prefixes != NULL) {
+        return -1;
+    }
+    char** copies = (char**)calloc((size_t)n, sizeof(char*));
+    if (copies == NULL) return -1;
+    for (int32_t i = 0; i < n; i++) {
+        if (sqls[i] == NULL || (copies[i] = strdup(sqls[i])) == NULL) {
+            for (int32_t j = 0; j < i; j++) free(copies[j]);
+            free(copies);
+            return -1;
+        }
+    }
+    pool->named_prefixes = copies;
+    atomic_store(&pool->n_named_prefixes, n);  // publishes the list
+    return 0;
 }
 
 // ABI MINOR 9. See `native_pool.h` for the contract.
