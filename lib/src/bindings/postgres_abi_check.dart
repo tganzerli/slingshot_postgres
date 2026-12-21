@@ -42,8 +42,9 @@ const int _k32BitMask = 0xFFFFFFFF;
     throw StateError(
       'ABI mismatch: native library reports MAJOR=$major MINOR=$minor, '
       'but Dart package expects MAJOR=$expectedMajor MINOR=$expectedMinor. '
-      'MAJOR mismatch is FATAL — rebuild '
-      'packages/slingshot_postgres/native/ or update the Dart package '
+      'MAJOR mismatch is FATAL — rebuild the native library from the '
+      'package root (cmake -S native -B native/build && '
+      'cmake --build native/build) or update the Dart package '
       '(kExpectedAbiMajor in lib/src/bindings/_postgres_abi_constants.dart).',
     );
   }
@@ -52,8 +53,9 @@ const int _k32BitMask = 0xFFFFFFFF;
     stderr.writeln(
       '[slingshot] WARNING: linked native library reports '
       'MINOR=$minor but Dart package expects MINOR>=$expectedMinor. '
-      'Some features may be unavailable; consider rebuilding '
-      'packages/slingshot_postgres/native/.',
+      'Some features may be unavailable; consider rebuilding the native '
+      'library from the package root (cmake -S native -B native/build && '
+      'cmake --build native/build).',
     );
   }
 

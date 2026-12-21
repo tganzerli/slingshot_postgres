@@ -1,7 +1,7 @@
 /// PostgreSQL connection pool — Dart facade over the native pool.
 ///
 /// ABI MAJOR 2 (2026-05-20): the pool is now a thin wrapper over the
-/// C-side `native_pool_t` (`native/c/include/native_pool.h`). The C
+/// C-side `native_pool_t` (`native/include/native_pool.h`). The C
 /// pool owns the connections, the worker threads, and the libpq I/O
 /// loop. The Dart side keeps a gate (`_inUse` counter + waiter queue)
 /// so it never invokes the blocking `pool_acquire` — instead it calls
@@ -70,7 +70,7 @@ class PoolConfig {
 
   /// Minimum connections to keep warm. Currently informational only
   /// — the native pool eagerly allocates `maxSize` conns at startup
-  /// (per `native/c/src/native_pool.c`). Kept on the config surface
+  /// (per `native/src/native_pool.c`). Kept on the config surface
   /// for API stability and future warm-up policies.
   final int minSize;
 

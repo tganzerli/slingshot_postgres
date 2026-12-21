@@ -1,5 +1,5 @@
 /// Dart wrapper around the C-side `native_pool_t` / `native_conn_t`
-/// primitives declared in `native/c/include/native_pool.h`.
+/// primitives declared in `native/include/native_pool.h`.
 ///
 /// Owns: nothing GC-tracked. Everything lives in the C heap and is
 /// released via [NativePool.destroy]. Misuse rules:

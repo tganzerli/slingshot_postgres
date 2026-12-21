@@ -4,6 +4,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.2
+
+### Fixed
+
+- The build hints in the missing-library, ABI-mismatch and unknown-port-code messages named a path of the source
+  repository (`packages/slingshot_postgres/native`), which does not exist in the published package. All three now say
+  `cmake -S native -B native/build && cmake --build native/build`, run from the package root.
+
+The native library is unchanged: `lib/_native/` is the one of 0.2.1 (ABI 2.10).
+
 ## 0.2.1
 
 ### Changed

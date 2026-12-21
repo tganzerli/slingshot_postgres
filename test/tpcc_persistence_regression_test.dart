@@ -20,11 +20,9 @@
 /// (several `executePipeline` calls inside one transaction — the Delivery
 /// pattern) — both asserted on a *brand-new* connection.
 ///
-/// MySQL/SQLite N/A: their `executeBatch` workers
-/// (`native/c/src/mysql_pool_worker.c:73`, `sqlite_pool_worker.c:172`)
-/// contain no transaction-control statements, so this regression class
-/// cannot occur there. Positive composition is covered by
-/// `mysql_batch_test.dart:72` and `sqlite/sqlite_driver_test.dart`.
+/// MySQL/SQLite N/A: their `executeBatch` workers live in their own
+/// packages and contain no transaction-control statements, so this
+/// regression class cannot occur there.
 ///
 /// No CI exists in this repo, so this guard is enforced only by a local
 /// `dart test` with a reachable Postgres. A silent skip (native lib not

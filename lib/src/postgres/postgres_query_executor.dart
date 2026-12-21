@@ -101,8 +101,9 @@ class PostgresQueryExecutor
       sql,
       'native worker posted unknown port code $portCode; this Dart package '
       'understands 1 (ok), 2 (aborted) and 3 (connection lost). The linked '
-      'native library is newer than the package — rebuild '
-      'packages/slingshot_postgres/native/ or update the package',
+      'native library is newer than the package — rebuild it from the '
+      'package root (cmake -S native -B native/build && '
+      'cmake --build native/build) or update the package',
     );
   }
 

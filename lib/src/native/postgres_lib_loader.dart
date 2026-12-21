@@ -70,9 +70,8 @@ const List<String> _devPaths = [
   '../native/c/build-macos',
 ];
 
-const String _buildHint = 'cmake -S packages/slingshot_postgres/native '
-    '-B packages/slingshot_postgres/native/build && '
-    'cmake --build packages/slingshot_postgres/native/build';
+const String _buildHint = 'from the package root: '
+    'cmake -S native -B native/build && cmake --build native/build';
 
 ffi.DynamicLibrary _openLibrary(
   LibNames names,

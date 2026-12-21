@@ -1,7 +1,7 @@
 /// native_pool_internal.h — Private layout of `native_pool_t` /
 /// `native_conn_t`, shared between `native_pool.c` and
 /// `native_pool_worker.c`. NOT exposed via the public ABI; nothing
-/// outside `native/c/src/` should include this file.
+/// outside `native/src/` should include this file.
 
 #ifndef NATIVE_POOL_INTERNAL_H
 #define NATIVE_POOL_INTERNAL_H
