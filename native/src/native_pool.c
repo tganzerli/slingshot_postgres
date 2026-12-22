@@ -322,7 +322,7 @@ void pool_destroy(native_pool_t* pool) {
 
     // Join + close each conn. pthread_join may block if a worker is
     // mid-query; that is bounded by the query's `timeout_ms` plus the
-    // shutdown check in the worker's select() loop.
+    // shutdown check in the worker's poll() loop.
     for (int32_t i = 0; i < pool->max_size; i++) {
         teardown_conn(&pool->conns[i]);
     }

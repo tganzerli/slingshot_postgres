@@ -6,7 +6,7 @@ order or jump to the pattern you need.
 ## Prerequisites
 
 - Postgres reachable at `localhost:5432`, database `teste`, user `postgres`, password `123`. Adjust the `_connInfo` constant at the top of each file if your setup differs.
-- Native library `libnative_db.{dylib,so,dll}` available where the resolver looks (see the package README for the 6-path search order).
+- Native library `libnative_db.{dylib,so}` available where the resolver looks (see "Native library" in the package README).
 
 ## Reading order
 
@@ -40,6 +40,5 @@ Each example creates the tables it needs (`produto`, `evento`, `counter`) with `
 
 ## What's NOT in the examples
 
-- **Isolate worker pool** (`IsolateWorkerPool`) — `@Deprecated` since ABI MAJOR 2. The native thread/conn pool inside `PostgresConnectionPool` is the recommended way to get parallelism.
-- **Prepared statements with parameter binding** — the ergonomic API is not exposed yet (tracked as the `prepared-statements-binary-format` task in the project repo). The current v1 inlines values into SQL strings; do not expose CRUD repositories to untrusted input.
+- **Bound parameters** — supported: pass `params: [Param.int4(1), Param.text('a')]` to `execute` with `$1`, `$2` in the SQL. Always bind values that come from users. See "API in detail" in the package README.
 - **LISTEN-NOTIFY / replication** — out of scope for v1.

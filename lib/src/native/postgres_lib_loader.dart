@@ -17,9 +17,8 @@
 /// directly — `PostgresConnectionPool` (and every other public entry point)
 /// resolves the binding internally via the per-isolate `SharedBinding`
 /// singleton. The functions stay exported within the package source tree
-/// because tests, benchmark harnesses, and the internal `IsolateWorkerPool`
-/// worker still need direct access. The `@internal` annotation triggers an
-/// analyzer warning if it leaks into external code.
+/// because tests and benchmark harnesses need direct access. The `@internal`
+/// annotation triggers an analyzer warning if it leaks into external code.
 library;
 
 import 'dart:ffi' as ffi;

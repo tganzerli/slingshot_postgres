@@ -344,9 +344,8 @@ typedef _ClearResultDart = void Function(ffi.Pointer<ffi.Void>);
 /// or instantiate `PostgresBinding` directly — use [PostgresConnectionPool]
 /// or any other public entry point, which resolves the binding internally
 /// via the per-isolate `SharedBinding` singleton. The class stays in the
-/// package source tree because tests and the internal `IsolateWorkerPool`
-/// worker still need direct access; the `@internal` annotation triggers
-/// an analyzer warning if it leaks into external code.
+/// package source tree because tests need direct access; the `@internal`
+/// annotation triggers an analyzer warning if it leaks into external code.
 @internal
 class PostgresBinding {
   /// Initializes the Dart Native API by passing

@@ -4,6 +4,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.3
+
+**With `slingshot_postgres_assets`, upgrade both packages to 0.2.3.** An app built with `dart build cli` loads the
+library bundled by the companion, so an older companion keeps the native faults below, possibly with no warning.
+
+### Removed
+
+- The pre-built library for macOS on Intel (`macos-x64`): Homebrew no longer supports it. On those machines, build the
+  library from the package's `native/` directory and point `DART_DB_CONNECTOR_NATIVE_LIB_PATH` at it.
+
+### Fixed
+
+- A connection whose socket got a file descriptor of 1024 or more, which happens when the process already holds that
+  many files and sockets, aborted the process on Linux at its first query, and on macOS failed with
+  `ConnectionLostException`. The native worker waited with `select()`, which cannot represent such a descriptor; it
+  now uses `poll()`. The ABI is unchanged (2.10).
+- Reconnecting after a lost connection could give up when the first address refused, without trying the next one:
+  with a multi-host `host=a,b` on Linux over a network, and on macOS with `localhost` resolving to `::1` first and the
+  server on IPv4 only. The first connection was not affected. Still open: an address that never answers uses up the
+  5 s reconnect budget, and every retry starts from it again, so the addresses after it are not reached.
+- The library documentation listed MySQL classes and an isolate worker pool that this package does not have, and the
+  examples README said that values could not be bound as parameters.
+
 ## 0.2.2
 
 ### Fixed

@@ -39,8 +39,8 @@ the HTTP results come from the M4 only.
   connection returns, so one request never leaks into the next.
 - **TLS:** every libpq TLS mode, tested with `verify-full` and client certificates; passwords are masked in every
   exception.
-- **Pre-built:** the native library ships in the package for Linux and macOS, x64 and arm64. You only install
-  `libpq`.
+- **Pre-built:** the native library ships in the package for Linux (x64 and arm64) and macOS (Apple Silicon). You only
+  install `libpq`.
 
 ## Install
 
@@ -89,14 +89,16 @@ per isolate.
 |---|---|
 | [`slingshot`](https://pub.dev/packages/slingshot) | The contract every driver implements. |
 | [`slingshot_postgres`](https://pub.dev/packages/slingshot_postgres) | This driver. |
+| [`slingshot_postgres_assets`](https://pub.dev/packages/slingshot_postgres_assets) | Opt-in build hook that bundles this driver's library with `dart build cli`. |
+| [`slingshot_mongo`](https://pub.dev/packages/slingshot_mongo) | MongoDB driver. |
 | [`orbiter`](https://pub.dev/packages/orbiter) | HTTP backend framework, no database dependency. |
 | [`orbiter_postgres`](https://pub.dev/packages/orbiter_postgres) | Kit for `orbiter` + this driver: one row-level-security transaction per request. |
 
-MySQL, MongoDB and SQLite drivers exist in the project and are not published yet.
+MySQL and SQLite drivers exist in the project and are not published yet.
 
 ## Status
 
-Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 8`.
+Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 10`.
 
 ## API in detail
 
@@ -220,8 +222,8 @@ are 0-based, as in a Dart list.
 
 ## Native library
 
-The package ships the native library pre-built in `lib/_native/<os>-<arch>/` for `linux-x64`, `linux-arm64`,
-`macos-x64` and `macos-arm64`. It links dynamically against `libpq`, which must be installed where the app
+The package ships the native library pre-built in `lib/_native/<os>-<arch>/` for `linux-x64`, `linux-arm64`
+and `macos-arm64`. It links dynamically against `libpq`, which must be installed where the app
 runs:
 
 | Platform | Runtime package |
@@ -229,7 +231,9 @@ runs:
 | Debian / Ubuntu | `apt install libpq5` |
 | macOS | `brew install libpq` |
 
-Windows is not supported (the native pool uses pthreads).
+There is no binary for macOS on Intel since 0.2.3: build it with
+`cmake -S native -B native/build && cmake --build native/build` from the package root and set
+`DART_DB_CONNECTOR_NATIVE_LIB_PATH`. Windows is not supported (the native pool uses pthreads).
 
 How the library is found, in order:
 

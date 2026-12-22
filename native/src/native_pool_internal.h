@@ -128,7 +128,7 @@ struct native_conn {
 #define CONN_HEALTH_LOST 1
 
 /// Attempts a non-blocking reconnect of `conn->pg`, driven by the same
-/// `select()` discipline the worker already uses for queries, so the
+/// `poll()` discipline the worker already uses for queries, so the
 /// shutdown budget promised by `pool_destroy` still holds.
 ///
 /// Returns 1 on success (health reset to OK), 0 otherwise.

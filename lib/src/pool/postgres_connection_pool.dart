@@ -394,8 +394,7 @@ class PostgresConnectionPool {
   PostgresConnectionPool(this.config) : _binding = SharedBinding.instance();
 
   /// Internal constructor that accepts an explicit [PostgresBinding].
-  /// Used by tests, benchmark harnesses, and the in-isolate worker of
-  /// the (deprecated) `IsolateWorkerPool`. Not part of the public API.
+  /// Used by tests and benchmark harnesses. Not part of the public API.
   @internal
   PostgresConnectionPool.withBinding(this._binding, this.config);
 

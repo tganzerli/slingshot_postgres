@@ -3,7 +3,7 @@
 /// lifetime of the pool. The worker is the ONLY thread that touches
 /// `conn->pg` in libpq (satisfies libpq §32.21 thread-safety).
 ///
-/// Reuses the `select() + PQconsumeInput + PQisBusy` pattern from
+/// Reuses the `wait + PQconsumeInput + PQisBusy` pattern from
 /// the deprecated `socket_watcher_thread` (now removed in MAJOR 2)
 /// but with N=1 socket per worker — eliminates the O(n) fan-out
 /// that motivated the refactor.
@@ -12,13 +12,13 @@
 #include "native_pool_internal.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/select.h>
 #include <time.h>
 #include <unistd.h>
 #include <libpq-fe.h>
@@ -34,7 +34,7 @@
 // WORKER_PORT_OK / WORKER_PORT_ABORTED / WORKER_PORT_CONN_LOST come
 // from that header via native_pool_internal.h.
 
-// Lower bound for the per-iteration `select()` so that the worker
+// Upper bound for the per-iteration socket wait so that the worker
 // observes `shutdown_requested` even on queries dispatched with no
 // wall-clock deadline (`timeout_ms == 0`). 1s ≈ a worst-case shutdown
 // latency that keeps tests snappy while staying invisible at runtime.
@@ -70,26 +70,41 @@ static int64_t ms_until(const struct timespec* deadline) {
     return s_diff * 1000 + ns_diff / 1000000;
 }
 
-// Fills `tv` with the next select() timeout. If `has_deadline` is 0
-// the timeout is WORKER_SHUTDOWN_POLL_MS so the worker still wakes
-// up to check `shutdown_requested`. Returns 0 if the deadline has
-// already expired (caller should treat as timeout).
-static int next_select_tv(struct timeval* tv,
-                          int has_deadline,
-                          const struct timespec* deadline) {
-    int64_t budget_ms;
-    if (has_deadline) {
-        budget_ms = ms_until(deadline);
-        if (budget_ms <= 0) return 0;
-        if (budget_ms > WORKER_SHUTDOWN_POLL_MS) {
-            budget_ms = WORKER_SHUTDOWN_POLL_MS;
-        }
-    } else {
+// Returns the next socket-wait timeout in milliseconds, capped at
+// WORKER_SHUTDOWN_POLL_MS so the worker still wakes up to check
+// `shutdown_requested`; without a deadline the cap is the timeout.
+// Returns 0 if the deadline has already expired (caller should treat
+// as timeout).
+static int next_wait_ms(int has_deadline, const struct timespec* deadline) {
+    if (!has_deadline) return (int)WORKER_SHUTDOWN_POLL_MS;
+    int64_t budget_ms = ms_until(deadline);
+    if (budget_ms <= 0) return 0;
+    if (budget_ms > WORKER_SHUTDOWN_POLL_MS) {
         budget_ms = WORKER_SHUTDOWN_POLL_MS;
     }
-    tv->tv_sec  = (long)(budget_ms / 1000);
-    tv->tv_usec = (long)((budget_ms % 1000) * 1000);
-    return 1;
+    return (int)budget_ms;
+}
+
+// Waits until `sock` is ready for `events` (POLLIN and/or POLLOUT).
+// Returns > 0 when ready, 0 on timeout, < 0 on error with `errno` set.
+// `revents`, when not NULL, receives what poll() reported. POLLERR and
+// POLLHUP count as ready, so the next libpq call finds the error.
+//
+// poll(), not select(): an fd_set only holds descriptors BELOW
+// FD_SETSIZE (1024). In a process with that many files or sockets open
+// a connection's socket lands above it, and FD_SET() then writes past
+// the set on the stack. One socket per call does not help: the limit
+// is on the descriptor's value, not on how many are watched.
+static int wait_socket(int sock, short events, int timeout_ms,
+                       short* revents) {
+    struct pollfd p = { .fd = sock, .events = events, .revents = 0 };
+    int rc = poll(&p, 1, timeout_ms);
+    if (rc > 0 && (p.revents & POLLNVAL)) {
+        errno = EBADF;
+        return -1;
+    }
+    if (revents != NULL) *revents = p.revents;
+    return rc;
 }
 
 // Best-effort PQcancel via libpq's thread-safe interface.
@@ -108,13 +123,13 @@ static void issue_cancel(PGconn* pg) {
 //
 // Drains the non-blocking conn's send buffer the libpq way. On
 // PQflush()==1 the buffer is not yet empty; instead of spinning we
-// wait (select) for the socket to become writable. We also watch for
+// wait (poll) for the socket to become writable. We also watch for
 // read-readiness: the server may be sending (e.g. a NOTICE) and libpq
 // §"Asynchronous Command Processing" tells us to PQconsumeInput first,
 // otherwise the write side can wedge when the peer's buffers fill.
 //
 // The wait honors the same query deadline and shutdown discipline as
-// the result-drain loops below, reusing next_select_tv()/issue_cancel().
+// the result-drain loops below, reusing next_wait_ms()/issue_cancel().
 // Returns WORKER_PORT_OK once the buffer is fully sent, or
 // WORKER_PORT_ABORTED on timeout / shutdown / socket error. For
 // timeout and shutdown issue_cancel() has already fired; any
@@ -136,18 +151,15 @@ static int64_t flush_outgoing(native_conn_t* conn,
             return WORKER_PORT_ABORTED;
         }
 
-        fd_set rfds, wfds;
-        FD_ZERO(&rfds); FD_SET(sock, &rfds);
-        FD_ZERO(&wfds); FD_SET(sock, &wfds);
-
-        struct timeval tv;
-        if (!next_select_tv(&tv, has_deadline, deadline)) {
+        int wait_ms = next_wait_ms(has_deadline, deadline);
+        if (wait_ms == 0) {
             // Wall-clock deadline expired while sending.
             issue_cancel(pg);
             return WORKER_PORT_ABORTED;
         }
 
-        int rc = select(sock + 1, &rfds, &wfds, NULL, &tv);
+        short got = 0;
+        int rc = wait_socket(sock, POLLIN | POLLOUT, wait_ms, &got);
         if (rc < 0) {
             if (errno == EINTR) continue;
             return WORKER_PORT_ABORTED;
@@ -156,7 +168,7 @@ static int64_t flush_outgoing(native_conn_t* conn,
             // Shutdown-poll tick or deadline — re-check both at top.
             continue;
         }
-        if (FD_ISSET(sock, &rfds)) {
+        if (got & ~POLLOUT) {
             // Consume server-side bytes so the peer keeps draining our
             // writes; also keeps libpq's input buffer coherent.
             if (PQconsumeInput(pg) == 0) return WORKER_PORT_ABORTED;
@@ -204,15 +216,12 @@ static int cancel_and_drain(native_conn_t* conn, PGconn* pg, int sock,
             return 0;
         }
         if (PQisBusy(pg)) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(sock, &rfds);
-            struct timeval tv;
-            if (!next_select_tv(&tv, 1, &grace)) {
+            int wait_ms = next_wait_ms(1, &grace);
+            if (wait_ms == 0) {
                 atomic_store(&conn->health, CONN_HEALTH_LOST);
                 return 0;
             }
-            int rc = select(sock + 1, &rfds, NULL, NULL, &tv);
+            int rc = wait_socket(sock, POLLIN, wait_ms, NULL);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 atomic_store(&conn->health, CONN_HEALTH_LOST);
@@ -259,7 +268,7 @@ static int is_error_status(ExecStatusType st) {
 
 // Drains every PGresult of the dispatched query into the per-conn
 // chain, calling `PQgetResult` only while `PQisBusy` is false, so the
-// worker never blocks outside `select()` and the wait stays under the
+// worker never blocks outside `poll()` and the wait stays under the
 // deadline and the shutdown poll. Returns OK once `PQgetResult`
 // yields NULL. On timeout/shutdown/error it cancels when appropriate,
 // frees the partial chain and returns ABORTED. A COPY result resets
@@ -288,12 +297,8 @@ static int64_t drain_into_chain(native_conn_t* conn,
         }
 
         if (!link_lost && PQisBusy(pg)) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(sock, &rfds);
-
-            struct timeval tv;
-            if (!next_select_tv(&tv, has_deadline, deadline)) {
+            int wait_ms = next_wait_ms(has_deadline, deadline);
+            if (wait_ms == 0) {
                 // Wall-clock deadline expired: cancel and drain, so the
                 // slot is usable again (or flagged for reset).
                 native_pool_free_result_chain(conn);
@@ -301,7 +306,7 @@ static int64_t drain_into_chain(native_conn_t* conn,
                 return WORKER_PORT_ABORTED;
             }
 
-            int rc = select(sock + 1, &rfds, NULL, NULL, &tv);
+            int rc = wait_socket(sock, POLLIN, wait_ms, NULL);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 native_pool_free_result_chain(conn);
@@ -520,12 +525,8 @@ static int64_t execute_pipeline(native_conn_t* conn,
         }
 
         if (PQisBusy(pg)) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(sock, &rfds);
-
-            struct timeval tv;
-            if (!next_select_tv(&tv, has_deadline, &deadline)) {
+            int wait_ms = next_wait_ms(has_deadline, &deadline);
+            if (wait_ms == 0) {
                 // Drain to the Sync so the conn can leave pipeline mode
                 // and take the ROLLBACK below (k101).
                 cancel_and_drain(conn, pg, sock, 1);
@@ -533,7 +534,7 @@ static int64_t execute_pipeline(native_conn_t* conn,
                 break;
             }
 
-            int rc = select(sock + 1, &rfds, NULL, NULL, &tv);
+            int rc = wait_socket(sock, POLLIN, wait_ms, NULL);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 atomic_store(&conn->health, CONN_HEALTH_LOST);  // libpq busy
@@ -967,12 +968,8 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
         }
 
         if (PQisBusy(pg)) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(sock, &rfds);
-
-            struct timeval tv;
-            if (!next_select_tv(&tv, has_deadline, &deadline)) {
+            int wait_ms = next_wait_ms(has_deadline, &deadline);
+            if (wait_ms == 0) {
                 if (cancelled) break;  // grace expired without the Sync
                 issue_cancel(pg);
                 cancelled = 1;
@@ -982,7 +979,7 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
                 continue;
             }
 
-            int rc = select(sock + 1, &rfds, NULL, NULL, &tv);
+            int rc = wait_socket(sock, POLLIN, wait_ms, NULL);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 status = WORKER_PORT_ABORTED;
@@ -1157,11 +1154,8 @@ static int exec_bounded(native_conn_t* conn, const char* sql,
             return 0;
         }
         if (PQisBusy(pg)) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(sock, &rfds);
-            struct timeval tv;
-            if (!next_select_tv(&tv, has_deadline, &deadline)) {
+            int wait_ms = next_wait_ms(has_deadline, &deadline);
+            if (wait_ms == 0) {
                 if (cancelled) {  // grace expired: results never ended
                     atomic_store(&conn->health, CONN_HEALTH_LOST);
                     return 0;
@@ -1172,7 +1166,7 @@ static int exec_bounded(native_conn_t* conn, const char* sql,
                 compute_deadline(&deadline, PREFIXED_CANCEL_GRACE_MS);
                 continue;
             }
-            int rc = select(sock + 1, &rfds, NULL, NULL, &tv);
+            int rc = wait_socket(sock, POLLIN, wait_ms, NULL);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 atomic_store(&conn->health, CONN_HEALTH_LOST);
@@ -1425,12 +1419,8 @@ static int64_t cached_pipeline(native_conn_t* conn,
         }
 
         if (PQisBusy(pg)) {
-            fd_set rfds;
-            FD_ZERO(&rfds);
-            FD_SET(sock, &rfds);
-
-            struct timeval tv;
-            if (!next_select_tv(&tv, has_deadline, &deadline)) {
+            int wait_ms = next_wait_ms(has_deadline, &deadline);
+            if (wait_ms == 0) {
                 if (cancelled) break;  // grace expired without the Sync
                 issue_cancel(pg);
                 cancelled = 1;
@@ -1440,7 +1430,7 @@ static int64_t cached_pipeline(native_conn_t* conn,
                 continue;
             }
 
-            int rc = select(sock + 1, &rfds, NULL, NULL, &tv);
+            int rc = wait_socket(sock, POLLIN, wait_ms, NULL);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 status = WORKER_PORT_ABORTED;
@@ -1764,7 +1754,7 @@ static int64_t execute_cached(native_conn_t* conn,
 // would be the only unsliced wait in this worker, and it would break
 // the promise `pool_destroy` makes in `native_pool.c` — that the join
 // is "bounded by the query's timeout_ms plus the shutdown check in the
-// worker's select() loop". `PQresetStart`/`PQresetPoll` expose exactly
+// worker's poll() loop". `PQresetStart`/`PQresetPoll` expose exactly
 // the sliced shape `flush_outgoing` already implements, so the reset
 // obeys `shutdown_requested` on the same ~1s granularity as everything
 // else here.
@@ -1792,10 +1782,33 @@ int native_pool_worker_reset(native_conn_t* conn) {
     struct timespec deadline;
     compute_deadline(&deadline, WORKER_RESET_BUDGET_MS);
 
+    // libpq wants the attempt treated as if PQresetPoll() had just
+    // returned PGRES_POLLING_WRITING: wait for the socket first, and call
+    // it only once the socket is ready. Called early, it takes a TCP
+    // connect still in progress for an established one; a refusal then
+    // fails the whole reset instead of moving on to the next address
+    // (`localhost` as ::1 then 127.0.0.1, or a multi-host conninfo).
+    PostgresPollingStatusType st = PGRES_POLLING_WRITING;
     while (1) {
         if (atomic_load(&conn->shutdown_requested)) return 0;
 
-        PostgresPollingStatusType st = PQresetPoll(pg);
+        int sock = PQsocket(pg);
+        if (sock < 0) return 0;
+
+        short want = st == PGRES_POLLING_READING ? POLLIN : POLLOUT;
+        int wait_ms = next_wait_ms(1, &deadline);
+        if (wait_ms == 0) return 0;  // budget spent
+
+        int rc = wait_socket(sock, want, wait_ms, NULL);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        // Shutdown-poll tick or the budget running out: still not ready,
+        // and both are re-checked at the top of the loop.
+        if (rc == 0) continue;
+
+        st = PQresetPoll(pg);
         if (st == PGRES_POLLING_OK) {
             // libpq drops non-blocking mode across a reset; the rest of
             // this file assumes it, so restore it before declaring the
@@ -1805,26 +1818,6 @@ int native_pool_worker_reset(native_conn_t* conn) {
             return 1;
         }
         if (st == PGRES_POLLING_FAILED) return 0;
-
-        int sock = PQsocket(pg);
-        if (sock < 0) return 0;
-
-        fd_set rfds, wfds;
-        FD_ZERO(&rfds);
-        FD_ZERO(&wfds);
-        if (st == PGRES_POLLING_READING) FD_SET(sock, &rfds);
-        else                             FD_SET(sock, &wfds);
-
-        struct timeval tv;
-        if (!next_select_tv(&tv, 1, &deadline)) return 0;  // budget spent
-
-        int rc = select(sock + 1, &rfds, &wfds, NULL, &tv);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            return 0;
-        }
-        // rc == 0 is a shutdown-poll tick or the budget running out;
-        // both are re-checked at the top of the loop.
     }
 }
 

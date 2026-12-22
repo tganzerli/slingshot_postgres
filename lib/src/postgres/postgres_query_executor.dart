@@ -204,13 +204,15 @@ class PostgresQueryExecutor
     return port.first.then((code) => code as int);
   }
 
-  /// ABI MINOR 7: whether the Extended path runs its statements through
-  /// the connection's cache of prepared statements
-  /// (`pool_submit_query_cached`). Set from
+  /// Whether this executor's statements go through the connection's cache
+  /// of prepared statements: the Extended path via
+  /// `pool_submit_query_cached` (ABI MINOR 7) and [executeBatch] via the
+  /// `cached` flag of `pool_submit_batch` (ABI MINOR 8). Set from
   /// `PoolConfig.statementCacheSize` by the executors that serve a
-  /// borrower; the pool's own reset executors leave it off. Ignored when
-  /// the linked library predates MINOR 7 (the pool refuses to start in
-  /// that case, so only a hand-built executor can hit it).
+  /// borrower; the pool's own reset executors leave it off. Ignored on the
+  /// Extended path when the linked library predates MINOR 7 (the pool
+  /// refuses to start in that case, so only a hand-built executor can hit
+  /// it).
   final bool _statementCache;
 
   /// The borrow this executor serves; `null` for the pool's own executors,
@@ -533,7 +535,10 @@ class PostgresQueryExecutor
   /// ABI MINOR 7: with [_statementCache], every case above goes through
   /// `pool_submit_query_cached` instead, the prefixes (reset, `BEGIN`)
   /// riding the same pipeline as the cached statement. A failure then
-  /// carries its SQLSTATE in the message.
+  /// carries its SQLSTATE in the message. Since MINOR 8 the native side
+  /// runs that call as a one-statement batch, the same machinery as
+  /// [executeBatch]; with the cache capacity at 0 and nothing left to
+  /// close it falls back to the uncached paths.
   Future<PostgresResultSet> _executeExtended(
       String sql, List<Param> params, bool binaryResult,
       {bool reset = false, bool begin = false}) async {

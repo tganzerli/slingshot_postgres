@@ -1,17 +1,18 @@
 name: build-native
 
 # Produces the pre-built native library that ships inside the package, so that
-# consumers on a supported platform need neither CMake nor a compiler. Four
+# consumers on a supported platform need neither CMake nor a compiler. Three
 # platforms, one library each, landing in lib/_native/<platform>/, where the
 # resolver looks. The collected artifact is committed to the repository before
 # a version is tagged.
 #
-# The same four files also go to `slingshot_postgres_assets/native/<platform>/`
+# The same three files also go to `slingshot_postgres_assets/native/<platform>/`
 # when the opt-in build-hook companion is released: its hook registers them as
 # code assets, so `dart build cli` bundles the library (bundle/lib/). The
 # layout per platform is identical; only the destination directory differs.
 #
-# Windows is absent by design: the native pool is built on POSIX threads.
+# Windows is absent by design: the native pool is built on POSIX threads. macOS
+# on Intel left in 0.2.3: Homebrew no longer supports it.
 #
 # The library links DYNAMICALLY against libpq, so consumers install libpq where
 # their app runs.
@@ -35,9 +36,6 @@ jobs:
             ext: so
           - platform: macos-arm64
             runner: macos-latest
-            ext: dylib
-          - platform: macos-x64
-            runner: macos-15-intel
             ext: dylib
     steps:
       - uses: actions/checkout@v4
@@ -76,6 +74,18 @@ jobs:
           dart pub get
           dart run tool/check_native.dart
 
+      - name: Connection above FD_SETSIZE, with the library that ships
+        # The build adds _FORTIFY_SOURCE here (Ubuntu's default), so the fault
+        # this guards against kills the process. A skipped test must not pass.
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          rm -rf native/build
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=123 -e POSTGRES_DB=teste postgres:16
+          for _ in $(seq 60); do docker exec pg pg_isready -h 127.0.0.1 -U postgres -d teste && break; sleep 1; done
+          dart test -r expanded test/high_fd_test.dart | tee high_fd.log
+          grep -q '+1: All tests passed!' high_fd.log
+
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}
@@ -98,7 +108,7 @@ jobs:
           for d in native-*; do mv "$d" "${d#native-}"; done
           found=$(find . -type f \( -name '*.so' -o -name '*.dylib' \) | wc -l)
           find . -type f | sort
-          [ "$found" -eq 4 ] || { echo "::error::expected 4 libraries, found $found"; exit 1; }
+          [ "$found" -eq 3 ] || { echo "::error::expected 3 libraries, found $found"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: native-all-platforms

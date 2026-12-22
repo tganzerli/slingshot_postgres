@@ -29,7 +29,7 @@ PGconn *connect_db(const char *conninfo) {
         PQfinish(conn);
         return NULL;
     }
-    // Same policy as the pool: non-blocking lets workers use select() +
+    // Same policy as the pool: non-blocking lets workers use poll() +
     // PQconsumeInput without blocking the whole thread.
     PQsetnonblocking(conn, 1);
     return conn;

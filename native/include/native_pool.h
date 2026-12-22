@@ -3,7 +3,7 @@
 /// Added in ABI MAJOR 2 as the runtime infrastructure.
 /// Each pool owns N PGconn* and N pthread workers in a
 /// 1:1 mapping; each worker drains the single pending slot of its conn
-/// via libpq blocking (`PQsendQuery` + `select`/`PQconsumeInput`/
+/// via libpq blocking (`PQsendQuery` + `poll`/`PQconsumeInput`/
 /// `PQisBusy` loop) and notifies Dart via `Dart_PostCObject_DL`.
 ///
 /// Ownership rules:
@@ -75,7 +75,7 @@ typedef struct native_conn native_conn_t;
 /// indistinguishable from a slow query.
 ///
 /// The worker has already attempted a sliced reconnect
-/// (`PQresetStart`/`PQresetPoll` driven by the worker's own `select()`
+/// (`PQresetStart`/`PQresetPoll` driven by the worker's own `poll()`
 /// loop, so the shutdown budget of `pool_destroy` is preserved). The
 /// slot's health is recorded either way.
 ///
@@ -152,7 +152,7 @@ void pool_release(native_pool_t* pool, native_conn_t* conn);
 /// Submits a single SQL statement to `conn`'s worker thread.
 ///
 /// Non-blocking. The worker wakes up, executes the query via libpq
-/// (`PQsendQuery` + `select`/`PQconsumeInput`/`PQisBusy` loop) and
+/// (`PQsendQuery` + `poll`/`PQconsumeInput`/`PQisBusy` loop) and
 /// posts to `port_id` one of the codes in "Worker port codes" below.
 ///
 /// `sql` may hold several statements (Simple Query Protocol). The
