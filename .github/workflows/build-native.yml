@@ -74,17 +74,21 @@ jobs:
           dart pub get
           dart run tool/check_native.dart
 
-      - name: Connection above FD_SETSIZE, with the library that ships
-        # The build adds _FORTIFY_SOURCE here (Ubuntu's default), so the fault
-        # this guards against kills the process. A skipped test must not pass.
+      - name: Native worker tests, with the library that ships
+        # A connection above FD_SETSIZE (the build adds _FORTIFY_SOURCE here,
+        # Ubuntu's default, so that fault kills the process), reconnecting
+        # over several hosts, and cancelling. A skipped test must not pass.
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           rm -rf native/build
           docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=123 -e POSTGRES_DB=teste postgres:16
           for _ in $(seq 60); do docker exec pg pg_isready -h 127.0.0.1 -U postgres -d teste && break; sleep 1; done
-          dart test -r expanded test/high_fd_test.dart | tee high_fd.log
-          grep -q '+1: All tests passed!' high_fd.log
+          for t in high_fd reset_next_address cancel_timeout; do
+            dart test -j 1 -r expanded "test/${t}_test.dart" | tee "$t.log"
+            # With a skipped test the line reads "+N ~M: All tests passed!".
+            grep -Eq '\+[0-9]+: All tests passed!' "$t.log"
+          done
 
       - uses: actions/upload-artifact@v4
         with:

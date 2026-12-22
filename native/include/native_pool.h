@@ -551,8 +551,13 @@ int pool_submit_multi_read(
 
 /// Sends a libpq `CancelRequest` for any in-flight query on `conn`.
 ///
-/// Fire-and-forget; thread-safe (libpq guarantees this for
-/// `PQcancel`). Idempotent on idle conns.
+/// Fire-and-forget; safe from any thread while the pool is alive (it must
+/// return before `pool_destroy` is called). Idempotent on idle conns.
+///
+/// Dropped when the conn is reconnecting, or when another `pool_cancel` on
+/// it has not returned yet. A statement submitted to a conn that has to
+/// reconnect first is therefore not cancelled by a call made in that
+/// interval: it still runs if the reconnect succeeds.
 ///
 /// ABI MAJOR 2: replaces MAJOR 1 `cancel_query(PGconn*)` — the
 /// parameter type changes to the pool's opaque handle to keep the

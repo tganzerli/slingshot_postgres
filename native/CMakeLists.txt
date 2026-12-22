@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(native_db
-    VERSION 0.2.3
+    VERSION 0.2.4
     DESCRIPTION "C wrapper over libpq with Dart Native Ports for async I/O"
     LANGUAGES C
 )

@@ -176,6 +176,58 @@ void main() {
       conn.release();
       pool.destroy();
     });
+
+    test('poolCancel keeps working, also on the session after a reconnect',
+        () async {
+      final binding = _binding();
+      final pool = _spawnPool(binding);
+      if (pool == null) {
+        markTestSkipped('Postgres not reachable');
+        return;
+      }
+      addTearDown(pool.destroy);
+      final conn = pool.acquire();
+      addTearDown(conn.release);
+
+      Future<int> run(String text, {bool cancel = false}) async {
+        final port = ReceivePort();
+        final sql = text.toNativeUtf8();
+        expect(
+            binding.poolSubmitQuery(conn.ptr, sql, port.sendPort.nativePort, 0),
+            1);
+        malloc.free(sql);
+        final done = port.first;
+        if (cancel) {
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+          binding.poolCancel(conn.ptr);
+        }
+        final code = await done as int;
+        for (var r = binding.pollResult(conn.ptr);
+            r != ffi.nullptr;
+            r = binding.pollResult(conn.ptr)) {
+          binding.clearResult(r);
+        }
+        return code;
+      }
+
+      Future<void> cancelTwice() async {
+        for (var i = 0; i < 2; i++) {
+          final watch = Stopwatch()..start();
+          expect(await run('SELECT pg_sleep(5)', cancel: true), 1);
+          expect(watch.elapsed, lessThan(const Duration(seconds: 3)));
+        }
+      }
+
+      await cancelTwice();
+      // The loss may be reported on this statement or on the next one.
+      final codes = [
+        await run('SELECT pg_terminate_backend(pg_backend_pid())'),
+        await run('SELECT 1'),
+      ];
+      expect(codes, contains(3), reason: 'the connection was lost');
+      expect(await run('SELECT 1'), 1);
+      await cancelTwice();
+    });
   });
 
   group('QueryTimeoutException via PostgresQueryExecutor', () {

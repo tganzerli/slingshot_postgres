@@ -171,7 +171,8 @@ Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 10`.
   `NativePoolStartupException` with libpq's reason, and the password is masked in every exception. See
   [Local PostgreSQL with TLS](#local-postgresql-with-tls).
 
-Not included yet: `LISTEN`/`NOTIFY` delivery, streaming replication, multi-host failover, Windows.
+Not included yet: `LISTEN`/`NOTIFY` delivery, streaming replication, multi-host failover beyond libpq's own
+host list, Windows.
 
 ### Savepoints
 

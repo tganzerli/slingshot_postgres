@@ -12,14 +12,17 @@
 ///     serves the same executor and the next borrow. If the cancel did not
 ///     take, the drain would give up, the slot would be reset and the pid
 ///     would change.
-///   * not fully sent: 64 MiB cannot cross the socket in 1 ms, so the deadline
+///   * not fully sent: a proxy stops reading while the statement goes out, so
+///     its 64 MiB cannot leave whatever the machine's speed, and the deadline
 ///     hits while sending. The session is given up (ConnectionLostException)
-///     instead of the send being finished, and the INSERT never runs.
+///     instead of the send being finished, and the INSERT never runs. The
+///     proxy reads again after the timeout: a send finished late would arrive.
 ///
 /// One-connection pools, so the next borrow is the same session. Requires
 /// the dev Postgres; skips if the native lib or the server is missing.
 library;
 
+import 'dart:async';
 import 'dart:ffi' as ffi;
 import 'dart:io' show Platform;
 import 'dart:typed_data';
@@ -31,11 +34,13 @@ import 'package:slingshot_postgres/src/native/postgres_native_pool.dart';
 import 'package:slingshot_postgres/src/postgres/postgres_query_executor.dart';
 import 'package:test/test.dart';
 
+import 'support/stall_proxy.dart';
+
 final _connInfo = Platform.environment['SLINGSHOT_PG_CONNINFO'] ??
     'host=localhost port=5432 dbname=teste user=postgres password=123';
 
 const _short = Duration(milliseconds: 300);
-const _tiny = Duration(milliseconds: 1);
+const _unsent = Duration(milliseconds: 100);
 
 /// How a path is driven: the executor flags it needs, and the pool's cache.
 final class _Path {
@@ -62,11 +67,13 @@ void main() {
   final b = binding;
   final hasCache = b.poolSubmitQueryCached != null;
 
-  Future<PostgresConnectionPool?> open({int cache = 0}) async {
+  Future<PostgresConnectionPool?> open(
+      {int cache = 0, String connInfo = ''}) async {
     final pool = PostgresConnectionPool.withBinding(
         b,
         PoolConfig(
-          connInfo: _connInfo,
+          // The last value of a repeated key wins.
+          connInfo: '$_connInfo $connInfo',
           minSize: 1,
           maxSize: 1,
           acquireTimeout: const Duration(seconds: 3),
@@ -197,26 +204,26 @@ void main() {
 
   final unsent = <_Path, Future<void> Function(PostgresQueryExecutor)>{
     const _Path('simple'): (e) async =>
-        (await e.execute('INSERT INTO k101_big VALUES ($bigLiteral)'))
+        (await e.execute('INSERT INTO k101_big (b) VALUES ($bigLiteral)'))
             .release(),
     const _Path('parameterised'): (e) async => (await e.execute(
-            r'INSERT INTO k101_big VALUES ($1)',
+            r'INSERT INTO k101_big (b) VALUES ($1)',
             params: [Param.bytea(big)]))
         .release(),
     const _Path('multi-read'): (e) async {
       for (final r in await e.executeMultiRead(
-          ['INSERT INTO k101_big VALUES ($bigLiteral)', 'SELECT 1'])) {
+          ['INSERT INTO k101_big (b) VALUES ($bigLiteral)', 'SELECT 1'])) {
         r.release();
       }
     },
     const _Path('pipeline'): (e) async =>
-        e.executePipeline(['INSERT INTO k101_big VALUES ($bigLiteral)']),
+        e.executePipeline(['INSERT INTO k101_big (b) VALUES ($bigLiteral)']),
     const _Path('prefixed (fused BEGIN)', deferredBegin: true): (e) async =>
-        (await e.execute(r'INSERT INTO k101_big VALUES ($1)',
+        (await e.execute(r'INSERT INTO k101_big (b) VALUES ($1)',
                 params: [Param.bytea(big)]))
             .release(),
     const _Path('cached', cache: 8): (e) async => (await e.execute(
-            r'INSERT INTO k101_big VALUES ($1)',
+            r'INSERT INTO k101_big (b) VALUES ($1)',
             params: [Param.bytea(big)]))
         .release(),
   };
@@ -229,7 +236,16 @@ void main() {
         markTestSkipped('library older than ABI MINOR 7');
         return;
       }
-      final pool = await open(cache: p.cache);
+      final proxy = await StallProxy.start(_connInfo);
+      if (proxy == null) {
+        markTestSkipped('the proxy needs SLINGSHOT_PG_CONNINFO as plain '
+            'key=value pairs, with a TCP `host`');
+        return;
+      }
+      addTearDown(proxy.close);
+      // `hostaddr` changes where it connects and keeps `host`, which TLS checks.
+      final pool = await open(
+          cache: p.cache, connInfo: 'hostaddr=127.0.0.1 port=${proxy.port}');
       if (pool == null) return;
       Future<void> admin(String sql) async {
         final leased = await pool.acquire();
@@ -257,10 +273,21 @@ void main() {
           Object? error;
           final leased = await pool.acquire();
           try {
+            await proxy.stall();
+            Timer? late;
             try {
-              await entry.value(executor(p, leased.raw, _tiny));
+              // Encoding 64 MiB runs in this call, before the submit; the
+              // timer starts after it, or a slow machine would use it up.
+              final sending = entry.value(executor(p, leased.raw, _unsent));
+              // Long after the deadline, so that a worker still sending
+              // fails the test instead of hanging it.
+              late = Timer(const Duration(seconds: 1), proxy.resume);
+              await sending;
             } catch (e) {
               error = e;
+            } finally {
+              late?.cancel();
+              await proxy.resume();
             }
           } finally {
             await leased.release();

@@ -163,6 +163,7 @@ static int init_conn(native_conn_t* conn,
     atomic_init(&conn->health, CONN_HEALTH_OK);
     stmt_cache_init(&conn->stmts);
 
+    conn->walk_opts = NULL;
     conn->pg = PQconnectdb(conninfo);
     if (PQstatus(conn->pg) != CONNECTION_OK) {
         // ABI MINOR 4: the libpq message goes to the caller's buffer when
@@ -179,22 +180,38 @@ static int init_conn(native_conn_t* conn,
     }
     PQsetnonblocking(conn->pg, 1);
 
+    if (pthread_mutex_init(&conn->cancel_mutex, NULL) != 0) {
+        PQfinish(conn->pg);
+        conn->pg = NULL;
+        return -1;
+    }
     if (pthread_mutex_init(&conn->slot_mutex, NULL) != 0) {
+        pthread_mutex_destroy(&conn->cancel_mutex);
         PQfinish(conn->pg);
         conn->pg = NULL;
         return -1;
     }
     if (pthread_cond_init(&conn->slot_cond, NULL) != 0) {
         pthread_mutex_destroy(&conn->slot_mutex);
+        pthread_mutex_destroy(&conn->cancel_mutex);
         PQfinish(conn->pg);
         conn->pg = NULL;
         return -1;
     }
 
+    conn->walk_opts = native_pool_worker_walk_options(conn->pg);
+    conn->cancel = PQgetCancel(conn->pg);
+    conn->cancel_gen = 0;
+
     if (pthread_create(&conn->worker, NULL,
                        native_pool_worker_main, conn) != 0) {
+        PQfreeCancel(conn->cancel);
+        conn->cancel = NULL;
+        PQconninfoFree(conn->walk_opts);
+        conn->walk_opts = NULL;
         pthread_cond_destroy(&conn->slot_cond);
         pthread_mutex_destroy(&conn->slot_mutex);
+        pthread_mutex_destroy(&conn->cancel_mutex);
         PQfinish(conn->pg);
         conn->pg = NULL;
         return -1;
@@ -214,6 +231,11 @@ static void teardown_conn(native_conn_t* conn) {
     stmt_cache_free(&conn->stmts);
     pthread_cond_destroy(&conn->slot_cond);
     pthread_mutex_destroy(&conn->slot_mutex);
+    pthread_mutex_destroy(&conn->cancel_mutex);
+    PQfreeCancel(conn->cancel);
+    conn->cancel = NULL;
+    PQconninfoFree(conn->walk_opts);
+    conn->walk_opts = NULL;
     PQfinish(conn->pg);
     conn->pg = NULL;
 }
@@ -888,13 +910,28 @@ int pool_conn_transaction_status(native_conn_t* conn) {
 // ─────────────────────────────────────────────────────────────────
 
 void pool_cancel(native_conn_t* conn) {
-    if (conn == NULL || conn->pg == NULL) return;
-    PGcancel* cancel = PQgetCancel(conn->pg);
-    if (cancel != NULL) {
-        char errbuf[256];
-        PQcancel(cancel, errbuf, sizeof(errbuf));
-        PQfreeCancel(cancel);
+    if (conn == NULL) return;
+    // Take the PGcancel out rather than hold the lock across PQcancel, which
+    // blocks: the worker would wait for it to start a reconnect. None to take
+    // means there is no session to cancel in (reconnecting) or a cancel is
+    // already on its way; this one is dropped either way.
+    pthread_mutex_lock(&conn->cancel_mutex);
+    PGcancel* cancel = conn->cancel;
+    uint32_t gen = conn->cancel_gen;
+    conn->cancel = NULL;
+    pthread_mutex_unlock(&conn->cancel_mutex);
+    if (cancel == NULL) return;
+
+    char errbuf[256];
+    PQcancel(cancel, errbuf, sizeof(errbuf));
+
+    pthread_mutex_lock(&conn->cancel_mutex);
+    if (gen == conn->cancel_gen) {
+        conn->cancel = cancel;
+        cancel = NULL;
     }
+    pthread_mutex_unlock(&conn->cancel_mutex);
+    PQfreeCancel(cancel);  // the session changed meanwhile; NULL is fine
 }
 
 // `poll_result` is declared in `native_db.h` (ABI MAJOR 2 changed

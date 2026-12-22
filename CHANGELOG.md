@@ -4,6 +4,24 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.4
+
+**With `slingshot_postgres_assets`, upgrade both packages to 0.2.4.** An app built with `dart build cli` loads the
+library bundled by the companion, so an older companion keeps the native faults below, possibly with no warning.
+
+### Fixed
+
+- With several hosts (`host=a,b`), a host that stopped answering used up the 5 s reconnect budget, and every retry
+  started from it again, so the hosts after it were never reached. A reconnect now splits the 5 s between the hosts;
+  one that refuses leaves its time to the next ones, and an error reported by the server, such as a bad password,
+  still ends the attempt, as in the first connection. With two hosts, a first host that takes more than 2.5 s to
+  connect is therefore passed over, and is not reconnected to while the second is down. A single host,
+  `load_balance_hosts=random` and `target_session_attrs=prefer-standby` reconnect as before. Still open: a single name
+  that resolves to several addresses does not get past the first one while that one does not answer.
+- A cancel sent while the connection was being re-established read the cancel key as libpq freed it. The worker now
+  prepares the key once per session, and a cancel during a reconnect is dropped. Only the internal binding sends such
+  a cancel; the public API does not.
+
 ## 0.2.3
 
 **With `slingshot_postgres_assets`, upgrade both packages to 0.2.3.** An app built with `dart build cli` loads the

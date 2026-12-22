@@ -103,6 +103,23 @@ struct native_conn {
     // worker re-attempts the reset before executing on it.
     _Atomic int health;                // CONN_HEALTH_*
 
+    // ── Reconnect over several hosts ──
+    // Resolved options of the first connection, kept only when
+    // `native_pool_worker_reset` walks the hosts itself; NULL otherwise.
+    // Set before the worker starts and read only by it.
+    PQconninfoOption* walk_opts;
+
+    // ── Cancel of the running statement ──
+    // `pool_cancel` runs while the worker is busy with `pg`, and a PGconn
+    // belongs to one thread: a reconnect frees the very key `PQgetCancel`
+    // copies. So the owner of `pg` makes the PGcancel, which libpq lets
+    // another thread use, once per session. NULL while reconnecting, and
+    // while a `pool_cancel` has it out. `cancel_gen` changes with the
+    // session, so a cancel taken from an old one is not put back.
+    pthread_mutex_t cancel_mutex;      // guards the two below
+    PGcancel* cancel;
+    uint32_t cancel_gen;
+
     // ── Prepared-statement cache (ABI MINOR 7) ──
     // Touched only by the worker. Mirrors the statements prepared on the
     // current server session; cleared by `native_pool_worker_reset`.
@@ -126,6 +143,11 @@ struct native_conn {
 ///              the reset before executing anything on it.
 #define CONN_HEALTH_OK   0
 #define CONN_HEALTH_LOST 1
+
+/// The options `native_pool_worker_reset` needs to try each host of `pg` on
+/// its own, or NULL when libpq's own reset serves: a single host, or a
+/// setting whose host order only libpq knows. Free with `PQconninfoFree`.
+PQconninfoOption* native_pool_worker_walk_options(PGconn* pg);
 
 /// Attempts a non-blocking reconnect of `conn->pg`, driven by the same
 /// `poll()` discipline the worker already uses for queries, so the

@@ -107,6 +107,17 @@ static int wait_socket(int sock, short events, int timeout_ms,
     return rc;
 }
 
+// Starts a new session as far as `pool_cancel` is concerned: `next` is its
+// PGcancel, or NULL while there is none (the link is gone or reconnecting).
+static void replace_cancel(native_conn_t* conn, PGcancel* next) {
+    pthread_mutex_lock(&conn->cancel_mutex);
+    PGcancel* old = conn->cancel;
+    conn->cancel = next;
+    conn->cancel_gen++;
+    pthread_mutex_unlock(&conn->cancel_mutex);
+    PQfreeCancel(old);
+}
+
 // Best-effort PQcancel via libpq's thread-safe interface.
 static void issue_cancel(PGconn* pg) {
     PGcancel* cancel = PQgetCancel(pg);
@@ -350,6 +361,9 @@ static int64_t drain_into_chain(native_conn_t* conn,
                     // socket open (out of memory) would make those pulls
                     // block, so it aborts like any other failure.
                     link_lost = 1;
+                    // No reset yet, so drop the key here: a cancel would only
+                    // block connecting to a server that may be gone.
+                    replace_cancel(conn, NULL);
                 } else {
                     native_pool_free_result_chain(conn);
                     atomic_store(&conn->health, CONN_HEALTH_LOST);  // libpq busy
@@ -1762,63 +1776,229 @@ static int64_t execute_cached(native_conn_t* conn,
 // Only the worker may call this: it touches `conn->pg`, and this worker
 // is the single thread libpq §32.21 allows to do so.
 
+// Why not always `PQresetStart`. Its asynchronous form ignores
+// `connect_timeout`: the caller keeps the time, and has no way to tell libpq
+// "enough of this host, try the next". A first host that never answers would
+// use up the whole budget, and the next reset would start from it again, so
+// the hosts after it were never reached. With several hosts the worker
+// therefore gives each one a share of the budget and, when a share runs out,
+// opens a new connection over the hosts after it. Whether a failure moves on
+// (a refusal, the wrong `target_session_attrs`) or ends the attempt (an error
+// the server reports, such as a bad password) stays libpq's decision, as in
+// the first connection.
+
 #define WORKER_RESET_BUDGET_MS ((int64_t)5000)
 
-int native_pool_worker_reset(native_conn_t* conn) {
-    PGconn* pg = conn->pg;
-    if (pg == NULL) return 0;
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 
-    // ABI MINOR 7: the server session — and every statement prepared on
-    // it — is gone from here on, whether or not the reset succeeds.
-    stmt_cache_clear(&conn->stmts);
-    conn->named_ready = 0;  // ABI MINOR 10: the named prefixes too
-
-    if (PQresetStart(pg) == 0) {
-        // Could not even begin — the conn stays marked LOST and the
-        // next acquire of this slot will try again.
-        return 0;
+static const char* option_value(const PQconninfoOption* opts,
+                                const char* keyword) {
+    for (const PQconninfoOption* o = opts; o->keyword != NULL; o++) {
+        if (strcmp(o->keyword, keyword) == 0) return o->val;
     }
+    return NULL;
+}
 
+static int option_is(const PQconninfoOption* opts, const char* keyword,
+                     const char* value) {
+    const char* v = option_value(opts, keyword);
+    return v != NULL && strcmp(v, value) == 0;
+}
+
+static int list_length(const char* list) {
+    int n = 1;
+    for (; *list != '\0'; list++) n += *list == ',';
+    return n;
+}
+
+// A comma-separated libpq list from item `index` on. A list of one item
+// serves every host, as libpq does with `port`.
+static const char* list_from(const char* list, int index) {
+    if (list_length(list) == 1) return list;
+    while (index > 0) index -= *list++ == ',';
+    return list;
+}
+
+static int list_item_is(const char* list, int index, const char* value) {
+    if (list == NULL || value == NULL) return 0;
+    const char* item = list_from(list, index);
+    size_t len = strcspn(item, ",");
+    return strlen(value) == len && memcmp(item, value, len) == 0;
+}
+
+// libpq counts hosts by `hostaddr` when it is given, by `host` otherwise.
+static int host_count(const PQconninfoOption* opts) {
+    const char* hosts = option_value(opts, "hostaddr");
+    if (hosts == NULL || *hosts == '\0') hosts = option_value(opts, "host");
+    return hosts == NULL ? 1 : list_length(hosts);
+}
+
+PQconninfoOption* native_pool_worker_walk_options(PGconn* pg) {
+    PQconninfoOption* opts = PQconninfo(pg);
+    if (opts == NULL) return NULL;
+    // `prefer-standby` goes over the list twice, and `random` follows an
+    // order drawn inside the PGconn: both stay with libpq's own reset.
+    if (host_count(opts) > 1 &&
+        !option_is(opts, "target_session_attrs", "prefer-standby") &&
+        !option_is(opts, "load_balance_hosts", "random")) {
+        return opts;
+    }
+    PQconninfoFree(opts);
+    return NULL;
+}
+
+// Starts a connection over the hosts from `first` on, every other option as
+// in the first connection. NULL when out of memory.
+static PGconn* start_from_host(const PQconninfoOption* opts, int first) {
+    size_t n = 0;
+    while (opts[n].keyword != NULL) n++;
+    const char** keywords = calloc(n + 1, sizeof(*keywords));
+    const char** values = calloc(n + 1, sizeof(*values));
+    PGconn* pg = NULL;
+    if (keywords != NULL && values != NULL) {
+        n = 0;
+        for (const PQconninfoOption* o = opts; o->keyword != NULL; o++) {
+            // The service file was already read into the other options.
+            if (o->val == NULL || strcmp(o->keyword, "service") == 0) continue;
+            int per_host = strcmp(o->keyword, "host") == 0 ||
+                           strcmp(o->keyword, "hostaddr") == 0 ||
+                           strcmp(o->keyword, "port") == 0;
+            keywords[n] = o->keyword;
+            values[n++] = per_host ? list_from(o->val, first) : o->val;
+        }
+        pg = PQconnectStartParams(keywords, values, 0);
+    }
+    free(keywords);
+    free(values);
+    return pg;
+}
+
+// The host libpq is at, counted from the first of the conninfo, given that
+// it is at `from` or later. Hosts may share a name and port and differ only
+// in `hostaddr` (one certificate name, one address per node), so an item
+// whose address matches too is preferred. `from` when it cannot be told (an
+// empty item, for which libpq reports the default): the hosts libpq already
+// passed may then be tried again, within the same budget.
+static int current_host(const PQconninfoOption* opts, PGconn* pg, int from) {
+    const char* addrs = option_value(opts, "hostaddr");
+    if (addrs != NULL && *addrs == '\0') addrs = NULL;
+    const char* names = option_value(opts, "host");
+    if (names == NULL || *names == '\0') names = addrs;
+    const char* ports = option_value(opts, "port");
+    int hosts = host_count(opts);
+    int same_name = -1;
+    for (int i = from; i < hosts; i++) {
+        if (!list_item_is(names, i, PQhost(pg)) ||
+            !list_item_is(ports, i, PQport(pg))) {
+            continue;
+        }
+        if (addrs == NULL || list_item_is(addrs, i, PQhostaddr(pg))) return i;
+        if (same_name < 0) same_name = i;
+    }
+    return same_name < 0 ? from : same_name;
+}
+
+typedef enum { CONNECT_FAILED, CONNECT_OK, CONNECT_TIMED_OUT } connect_end_t;
+
+// Drives a started connection of `conn->pg` to its end, no later than `end`
+// (`monotonic_ms`). `poll_step` is `PQresetPoll` or `PQconnectPoll`. With
+// `host`, that host gets only its share of the time left, renewed each time
+// libpq moves on, and `*host` follows it.
+static connect_end_t drive_connect(
+    native_conn_t* conn, PostgresPollingStatusType (*poll_step)(PGconn*),
+    int64_t end, int* host) {
+    PGconn* pg = conn->pg;
+    int hosts = host != NULL ? host_count(conn->walk_opts) : 1;
+    int at = -1;  // the host `deadline` is for
     struct timespec deadline;
-    compute_deadline(&deadline, WORKER_RESET_BUDGET_MS);
 
-    // libpq wants the attempt treated as if PQresetPoll() had just
+    // libpq wants the attempt treated as if the poll function had just
     // returned PGRES_POLLING_WRITING: wait for the socket first, and call
     // it only once the socket is ready. Called early, it takes a TCP
     // connect still in progress for an established one; a refusal then
-    // fails the whole reset instead of moving on to the next address
+    // fails the whole attempt instead of moving on to the next address
     // (`localhost` as ::1 then 127.0.0.1, or a multi-host conninfo).
     PostgresPollingStatusType st = PGRES_POLLING_WRITING;
     while (1) {
-        if (atomic_load(&conn->shutdown_requested)) return 0;
+        if (atomic_load(&conn->shutdown_requested)) return CONNECT_FAILED;
 
         int sock = PQsocket(pg);
-        if (sock < 0) return 0;
+        if (sock < 0) return CONNECT_FAILED;
+
+        if (host != NULL) *host = current_host(conn->walk_opts, pg, *host);
+        int now_at = host != NULL ? *host : 0;
+        if (now_at != at) {
+            at = now_at;
+            int64_t left = end - monotonic_ms();
+            if (left <= 0) return CONNECT_TIMED_OUT;
+            compute_deadline(&deadline, left / (hosts - at) + 1);
+        }
 
         short want = st == PGRES_POLLING_READING ? POLLIN : POLLOUT;
         int wait_ms = next_wait_ms(1, &deadline);
-        if (wait_ms == 0) return 0;  // budget spent
+        if (wait_ms == 0) return CONNECT_TIMED_OUT;
 
         int rc = wait_socket(sock, want, wait_ms, NULL);
         if (rc < 0) {
             if (errno == EINTR) continue;
-            return 0;
+            return CONNECT_FAILED;
         }
         // Shutdown-poll tick or the budget running out: still not ready,
         // and both are re-checked at the top of the loop.
         if (rc == 0) continue;
 
-        st = PQresetPoll(pg);
+        st = poll_step(pg);
         if (st == PGRES_POLLING_OK) {
-            // libpq drops non-blocking mode across a reset; the rest of
-            // this file assumes it, so restore it before declaring the
-            // slot healthy.
+            // A fresh or reset connection is in blocking mode; the rest of
+            // this file assumes non-blocking, so restore it before
+            // declaring the slot healthy.
             PQsetnonblocking(pg, 1);
+            replace_cancel(conn, PQgetCancel(pg));
             atomic_store(&conn->health, CONN_HEALTH_OK);
-            return 1;
+            return CONNECT_OK;
         }
-        if (st == PGRES_POLLING_FAILED) return 0;
+        if (st == PGRES_POLLING_FAILED) return CONNECT_FAILED;
     }
+}
+
+int native_pool_worker_reset(native_conn_t* conn) {
+    if (conn->pg == NULL) return 0;
+
+    // ABI MINOR 7: the server session — and every statement prepared on
+    // it — is gone from here on, whether or not the reset succeeds.
+    stmt_cache_clear(&conn->stmts);
+    conn->named_ready = 0;  // ABI MINOR 10: the named prefixes too
+    replace_cancel(conn, NULL);
+
+    // On failure, either way, the conn stays marked LOST and the next
+    // acquire of this slot will try again.
+    int64_t end = monotonic_ms() + WORKER_RESET_BUDGET_MS;
+    if (conn->walk_opts == NULL) {
+        if (PQresetStart(conn->pg) == 0) return 0;
+        return drive_connect(conn, PQresetPoll, end, NULL) == CONNECT_OK;
+    }
+
+    int hosts = host_count(conn->walk_opts);
+    for (int host = 0; host < hosts; host++) {
+        PGconn* next = start_from_host(conn->walk_opts, host);
+        if (next == NULL) return 0;
+        // The old connection goes first, not after the new one is up: its
+        // session may still hold a transaction and locks. A failed attempt
+        // stays in `pg`, which is never NULL while the worker runs.
+        PGconn* old = conn->pg;
+        conn->pg = next;
+        PQfinish(old);
+
+        if (PQstatus(next) == CONNECTION_BAD) return 0;
+        connect_end_t rc = drive_connect(conn, PQconnectPoll, end, &host);
+        if (rc != CONNECT_TIMED_OUT) return rc == CONNECT_OK;
+        if (monotonic_ms() >= end) return 0;
+    }
+    return 0;
 }
 
 // Turns a generic ABORTED into CONN_LOST when the session is gone (the
