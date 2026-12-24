@@ -110,7 +110,9 @@ void main() {
       expect(_hex(_encode(Param.float4(3.4028235e38))), '7f7fffff');
       expect(_hex(_encode(Param.float4(double.infinity))), '7f800000');
       expect(_hex(_encode(Param.float4(double.negativeInfinity))), 'ff800000');
-      expect(_hex(_encode(Param.float4(double.nan))), startsWith('7fc'));
+      // The sign of `double.nan` depends on the CPU: set on x86-64, clear on
+      // arm64.
+      expect(_hex(_encode(Param.float4(double.nan))), matches('^[7f]fc'));
     });
   });
 
