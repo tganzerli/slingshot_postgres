@@ -48,10 +48,8 @@ abstract final class PostgresOid {
   static const int text = 25;
 
   /// `numeric` / `decimal` (arbitrary precision; in text mode comes as
-  /// a decimal string like `"123.45"`). Decoded as `double` here for
-  /// ergonomics — TPC-C-style money math is < 8 decimal digits and
-  /// fits in IEEE 754 without loss. If exact decimal is needed, the
-  /// caller can read the raw bytes and use a BigDecimal package.
+  /// a decimal string like `"123.45"`). Decoded as `PostgresNumeric`,
+  /// which keeps the exact digits; `getDouble` converts it.
   static const int numeric = 1700;
 
   /// `json`

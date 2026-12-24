@@ -4,6 +4,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.5
+
+**With `slingshot_postgres_assets`, upgrade both packages to 0.2.5.** The companion 0.2.4+1 accepts no driver newer than
+0.2.4, so an app that depends on it stays without the fixes below. The native library is the same as in 0.2.4.
+
+### Fixed
+
+- **Security:** a `text`, `varchar`, `bpchar`, `json` or `numeric` parameter with a NUL character was cut at it, with no
+  error, so the server compared or stored a shorter value than the one bound: a filter could match another row, and
+  `set_config` could set another tenant. It now throws `ArgumentError` before the statement is sent, as `Param.textArray`
+  already did; so does `Param.jsonb`, which the server refused. Update if external text can reach a parameter.
+- **Security:** SQL text and connection strings were also cut at a NUL character. The end of a statement, such as its last
+  condition, was dropped; in `executeMultiRead`, a value in one read could turn a value of the next into SQL, even with
+  both quoted correctly; and a connection string lost the options after it, such as `sslmode=verify-full`. Each now throws
+  `ArgumentError` before anything is sent; a `sessionResetQuery` with one is refused by `start()`. Update if external
+  text can reach either.
+- `Param.numeric` kept only the low 8 bits of each character, so text that is not a number could arrive as one. A
+  character outside ASCII now throws `ArgumentError`.
+- `Param.float4` sent a finite value too large for a `float4` as `Infinity`. It now throws `ArgumentError`.
+
 ## 0.2.4
 
 **With `slingshot_postgres_assets`, upgrade both packages to 0.2.4.** An app built with `dart build cli` loads the

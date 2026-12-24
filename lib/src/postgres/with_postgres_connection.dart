@@ -3,10 +3,12 @@
 ///
 /// Use this for read-only / autocommit work where a transaction's BEGIN +
 /// COMMIT round-trips would be pure overhead. A single read costs one
-/// round-trip here; inside [withTransaction] it costs up to three (BEGIN +
-/// statement + COMMIT — and on the Extended Query path the BEGIN-piggyback
-/// does not fuse, so all three are paid). For atomicity across statements,
-/// use [withTransaction] instead.
+/// round-trip here; inside [withTransaction] it costs two: the statement,
+/// which carries the BEGIN with it, and the COMMIT. On the Extended Query
+/// path that fusion needs native ABI 2.5; an older library sends the BEGIN
+/// on its own, for three. Neither count includes the session reset at
+/// release, which the default [PoolConfig] sends in both. For atomicity across
+/// statements, use [withTransaction] instead.
 ///
 /// The [PostgresQueryExecutorContract] passed to [body] runs each statement in the server's
 /// autocommit mode. Result sets read inside [body] must be fully consumed

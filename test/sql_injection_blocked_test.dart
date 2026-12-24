@@ -234,5 +234,89 @@ void main() {
         await pool.close();
       }
     });
+
+    // Cut at the NUL, `alpha\0x` would match the row `alpha`.
+    test('a value with a NUL is refused, and the connection goes on', () async {
+      final binding = _binding();
+      final pool = await _freshPool(binding).catchError((Object e) {
+        markTestSkipped('Postgres not reachable: $e');
+        throw e;
+      });
+
+      try {
+        final uow = PostgresUnitOfWork(pool);
+        await uow.begin();
+        try {
+          final exec = uow.executor;
+          await _resetTable(exec);
+          const byText =
+              'SELECT id FROM injection_target WHERE descricao = \$1';
+          const cut = 'alpha\u0000x';
+
+          await expectLater(
+              exec.execute(byText, params: [Param.text(cut)]).then((rs) {
+                final n = rs.rowCount;
+                rs.release();
+                return n;
+              }),
+              throwsArgumentError);
+          await expectLater(
+              (exec as PostgresBatchExecutor).executeBatch([
+                PgBatchQuery(byText, [Param.text('beta')]),
+                PgBatchQuery(byText, [Param.text(cut)]),
+              ]).then((all) {
+                final n = [for (final rs in all) rs.rowCount];
+                for (final rs in all) {
+                  rs.release();
+                }
+                return n;
+              }),
+              throwsArgumentError);
+
+          // Nothing was sent: the transaction is still usable.
+          final rs = await exec.execute(byText, params: [Param.text('alpha')]);
+          try {
+            expect(rs.row(0).getInt('id'), 1);
+          } finally {
+            rs.release();
+          }
+        } finally {
+          await uow.rollback();
+        }
+      } finally {
+        await pool.close();
+      }
+    });
+
+    test('a setting with a NUL is refused, not cut to another tenant',
+        () async {
+      final binding = _binding();
+      final pool = await _freshPool(binding).catchError((Object e) {
+        markTestSkipped('Postgres not reachable: $e');
+        throw e;
+      });
+
+      try {
+        final uow = PostgresUnitOfWork(pool);
+        await uow.begin();
+        try {
+          await expectLater(
+              uow.executor
+                  .execute('SELECT set_config(\$1, \$2, true) AS t', params: [
+                Param.text('app.tenant'),
+                Param.text('acme\u0000x'),
+              ]).then((rs) {
+                final tenant = rs.row(0).getString('t');
+                rs.release();
+                return tenant;
+              }),
+              throwsArgumentError);
+        } finally {
+          await uow.rollback();
+        }
+      } finally {
+        await pool.close();
+      }
+    });
   });
 }

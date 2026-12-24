@@ -6,6 +6,7 @@
 /// Postgres is covered by `binary_decoder_test.dart`.
 library;
 
+import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:typed_data';
 
@@ -95,6 +96,22 @@ void main() {
       expect(p.format, 1);
       expect(_hex(_encode(p)), '3f800000');
     });
+
+    test('a finite value that does not fit is refused', () {
+      for (final v in [1e39, -1e39, 3.4028236e38, double.maxFinite]) {
+        expect(() => _encode(Param.float4(v)), throwsArgumentError,
+            reason: '$v');
+      }
+    });
+
+    test('the largest float4, infinity and NaN still pass', () {
+      expect(_hex(_encode(Param.float4(3.4028234663852886e38))), '7f7fffff');
+      // Rounds down to the largest float4.
+      expect(_hex(_encode(Param.float4(3.4028235e38))), '7f7fffff');
+      expect(_hex(_encode(Param.float4(double.infinity))), '7f800000');
+      expect(_hex(_encode(Param.float4(double.negativeInfinity))), 'ff800000');
+      expect(_hex(_encode(Param.float4(double.nan))), startsWith('7fc'));
+    });
   });
 
   group('Param.float8', () {
@@ -112,6 +129,21 @@ void main() {
       expect(p.oid, PostgresOid.numeric);
       expect(p.format, 0);
       expect(_encode(p), Uint8List.fromList('123.45'.codeUnits));
+    });
+  });
+
+  // One byte per character used to be kept: U+0131 arrived as '1'.
+  group('Param.numeric outside ASCII', () {
+    for (final v in ['\u0131', '1\u0100', '\uff11', '1\u00a0', '1é']) {
+      test('${v.runes.map((r) => r.toRadixString(16)).join(' ')}: refused', () {
+        expect(() => Param.numeric(v).encode(), throwsArgumentError);
+      });
+    }
+
+    test('what PostgreSQL accepts keeps its bytes', () {
+      for (final v in ['0', '-1.5e10', ' 12 ', 'NaN', '-Infinity', '1_000']) {
+        expect(_encode(Param.numeric(v)), ascii.encode(v), reason: v);
+      }
     });
   });
 
@@ -139,6 +171,51 @@ void main() {
       expect(Param.json('{"k":1}').format, 0);
       expect(_encode(Param.json('{"k":1}')),
           Uint8List.fromList('{"k":1}'.codeUnits));
+    });
+  });
+
+  // libpq reads a text-format value up to its first NUL: the server would get
+  // a shorter value than the caller bound.
+  group('a NUL in a text value', () {
+    final factories = <String, Param Function(String)>{
+      'text': Param.text,
+      'varchar': Param.varchar,
+      'bpchar': Param.bpchar,
+      'json': Param.json,
+      'jsonb': Param.jsonb,
+      'textArray': (v) => Param.textArray(['ok', v]),
+      'numeric': Param.numeric,
+    };
+    const values = <String, String>{
+      'alone': '\u0000',
+      'first': '\u000012',
+      'in the middle': '12\u000034',
+      'last': '12\u0000',
+      'after a non-ASCII character': 'é中😀\u0000z',
+    };
+    for (final MapEntry(key: type, value: param) in factories.entries) {
+      for (final MapEntry(key: where, :value) in values.entries) {
+        test('$type, $where: refused', () {
+          expect(() => param(value).encode(), throwsArgumentError);
+          expect(() => marshalParams([Param.int4(1), param(value)]),
+              throwsArgumentError);
+        });
+      }
+    }
+
+    test('the message does not repeat the value', () {
+      for (final param in factories.values) {
+        expect(
+            () => param('secret\u0000z').encode(),
+            throwsA(isA<ArgumentError>()
+                .having((e) => '$e', 'text', isNot(contains('secret')))));
+      }
+    });
+
+    test('other text keeps its UTF-8 bytes', () {
+      for (final v in ['', 'a', '\u0001\u007f', 'café', '中文', 'x😀y']) {
+        expect(_encode(Param.text(v)), utf8.encode(v), reason: v);
+      }
     });
   });
 

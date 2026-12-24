@@ -27,6 +27,7 @@ import 'package:ffi/ffi.dart';
 import 'package:meta/meta.dart';
 
 import '../bindings/postgres_binding.dart';
+import '../internal/refuse_nul.dart';
 
 /// Result codes posted by a worker after one submit completes.
 ///
@@ -136,7 +137,8 @@ class NativePool {
 
   /// Spawns a `native_pool_t` with `maxSize` worker threads + conns.
   /// Throws [NativePoolStartupException] if `pool_create` returns
-  /// null on the C side.
+  /// null on the C side, and [ArgumentError] if [conninfo] has a NUL
+  /// character: cut there, it would lose what follows, such as `sslmode`.
   factory NativePool.create({
     required PostgresBinding binding,
     required String conninfo,
@@ -144,6 +146,7 @@ class NativePool {
     required int maxSize,
     required Duration acquireTimeout,
   }) {
+    refuseNul(conninfo, 'The connection string');
     final p = conninfo.toNativeUtf8();
     final withError = binding.poolCreateWithError;
     // ABI MINOR 4: a caller-owned buffer for the libpq startup message.
@@ -223,6 +226,7 @@ class NativeConn {
     if (_released) {
       throw StateError('NativeConn: already released');
     }
+    refuseNul(sql, 'SQL text');
     final port = ReceivePort();
     final sqlPtr = sql.toNativeUtf8();
     try {
@@ -256,6 +260,9 @@ class NativeConn {
     }
     if (queries.isEmpty) {
       throw ArgumentError.value(queries, 'queries', 'must be non-empty');
+    }
+    for (final sql in queries) {
+      refuseNul(sql, 'SQL text');
     }
     final n = queries.length;
     final native = malloc<ffi.Pointer<Utf8>>(n);

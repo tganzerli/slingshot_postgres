@@ -18,7 +18,7 @@ import 'package:slingshot_postgres/slingshot_postgres.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('barrel exposes 28 stable/deprecated/experimental symbols', () {
+  test('barrel exposes its stable and experimental symbols', () {
     // Pool primitives (5)
     expect(PoolAcquireStats, isA<Type>());
     expect(PoolConfig, isA<Type>());

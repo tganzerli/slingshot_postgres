@@ -52,6 +52,9 @@ typedef SqlStmt = (String sql, List<Param> params);
 /// jsonb). Otherwise text format is used (numeric, text, varchar,
 /// bpchar, json) — for these, the server parses identically and the
 /// extra round-trip latency is negligible.
+///
+/// PostgreSQL text cannot hold a NUL character: a text or JSON value with
+/// one throws [ArgumentError] before its statement is sent.
 sealed class Param {
   const Param();
 
@@ -85,6 +88,7 @@ sealed class Param {
   const factory Param.int8(int value) = _ParamInt8;
 
   /// `float4` / `real` (OID 700, binary 4 bytes IEEE 754 big-endian).
+  /// Throws [ArgumentError] if [value] is finite but too large for a `float4`.
   const factory Param.float4(double value) = _ParamFloat4;
 
   /// `float8` / `double precision` (OID 701, binary 8 bytes IEEE 754 BE).
@@ -95,7 +99,8 @@ sealed class Param {
   /// Binary `numeric` is non-trivial (variable-width digit groups +
   /// scale + sign — see Postgres `numeric.c`). Sending as text lets
   /// the server's parser do the conversion; precision is preserved
-  /// because no float intermediate exists.
+  /// because no float intermediate exists. A NUL or a character outside
+  /// ASCII throws [ArgumentError].
   const factory Param.numeric(String value) = _ParamNumeric;
 
   /// `text` (OID 25, text format UTF-8).
@@ -307,6 +312,9 @@ final class _ParamFloat4 extends Param {
   @override
   Uint8List encode() {
     final b = ByteData(4)..setFloat32(0, value, Endian.big);
+    if (value.isFinite && !b.getFloat32(0, Endian.big).isFinite) {
+      throw ArgumentError('value out of range for float4');
+    }
     return b.buffer.asUint8List();
   }
 }
@@ -333,7 +341,18 @@ final class _ParamNumeric extends Param {
   @override
   int get format => 0;
   @override
-  Uint8List encode() => Uint8List.fromList(value.codeUnits);
+  Uint8List encode() {
+    final out = Uint8List(value.length);
+    for (var i = 0; i < out.length; i++) {
+      final cu = value.codeUnitAt(i);
+      // Uint8List keeps the low 8 bits: U+0131 would become the digit '1'.
+      if (cu == 0 || cu >= 0x80) {
+        throw ArgumentError('a numeric value must be ASCII, without NUL');
+      }
+      out[i] = cu;
+    }
+    return out;
+  }
 }
 
 abstract final class _ParamTextLike extends Param {
@@ -346,6 +365,7 @@ abstract final class _ParamTextLike extends Param {
     final bytes = <int>[];
     for (final cu in value.runes) {
       if (cu < 0x80) {
+        if (cu == 0) _nulInText();
         bytes.add(cu);
       } else if (cu < 0x800) {
         bytes.add(0xC0 | (cu >> 6));
@@ -363,6 +383,11 @@ abstract final class _ParamTextLike extends Param {
     }
     return Uint8List.fromList(bytes);
   }
+
+  // libpq would cut the value there. The message does not repeat the value,
+  // which may come from outside.
+  static Never _nulInText() => throw ArgumentError(
+      'a PostgreSQL text value cannot contain a NUL character');
 }
 
 final class _ParamText extends _ParamTextLike {
@@ -678,10 +703,6 @@ final class _ParamTextArray extends _ParamArray<String> {
   int get elementOid => PostgresOid.text;
   @override
   Uint8List encodeElement(String value) {
-    if (value.contains('\u0000')) {
-      throw ArgumentError.value(
-          value, 'values', 'a text element cannot contain a NUL character');
-    }
     // `text_send` is the raw UTF-8: the text-format bytes are the binary ones.
     return _ParamText(value).encode();
   }

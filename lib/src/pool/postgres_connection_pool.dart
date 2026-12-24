@@ -35,6 +35,7 @@ import 'package:meta/meta.dart';
 
 import '../internal/postgres_shared_binding.dart';
 import '../bindings/postgres_binding.dart';
+import '../internal/refuse_nul.dart';
 import '../native/postgres_native_pool.dart';
 import '../postgres/postgres_query_executor.dart';
 import '../postgres/session_reset.dart';
@@ -450,6 +451,10 @@ class PostgresConnectionPool {
   Future<void> start() async {
     if (_closed) throw StateError('Pool is closed');
     if (_nativePool != null) return;
+    // The release swallows a failing reset, so a refusal there would leave
+    // the session of one borrower to the next.
+    final resetQuery = config.sessionResetQuery;
+    if (resetQuery != null) refuseNul(resetQuery, 'sessionResetQuery');
     if (config.deferSessionReset &&
         config.sessionResetQuery != _defaultResetQuery) {
       throw ArgumentError.value(

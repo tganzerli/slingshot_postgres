@@ -16,6 +16,7 @@ import 'package:meta/meta.dart';
 
 import '../bindings/postgres_binding.dart';
 import '../decoder/postgres_result_row.dart';
+import '../internal/refuse_nul.dart';
 import '../native/postgres_native_pool.dart' show WorkerPortCode;
 import '../pool/postgres_connection_pool.dart' show PooledConnection;
 import 'batch.dart';
@@ -49,7 +50,8 @@ abstract interface class PostgresQueryExecutorContract {
   /// alongside `binaryResult: true` to force the extended path).
   ///
   /// Throws [QueryFailedException] if libpq refuses to send the query or
-  /// the connection enters an error state during dispatch.
+  /// the connection enters an error state during dispatch, and
+  /// [ArgumentError], before sending anything, if [sql] has a NUL character.
   Future<PostgresResultSet> execute(
     String sql, {
     List<Param> params,
@@ -318,6 +320,7 @@ class PostgresQueryExecutor
   Future<PostgresResultSet> _execute(
       String sql, List<Param> params, bool binaryResult) async {
     _refuseIfLost();
+    refuseNul(sql, 'SQL text');
     final reset = _takeReset();
     // Fast path: zero params + text result → Simple Query Protocol
     // (no marshalling, no PQexecParams overhead). Identical to the
@@ -828,6 +831,9 @@ class PostgresQueryExecutor
   Future<List<PostgresResultSet>> _runBatch(
       List<PgBatchQuery> queries, bool binaryResult) async {
     _refuseIfLost();
+    for (final q in queries) {
+      refuseNul(q.sql, 'SQL text');
+    }
     final submit = debugForceSequentialBatch ? null : _binding.poolSubmitBatch;
     if (submit == null) {
       final out = <PostgresResultSet>[];
@@ -1025,6 +1031,11 @@ class PostgresQueryExecutor
 
   Future<List<PostgresResultSet>> _executeMultiRead(List<String> reads) async {
     _refuseIfLost();
+    // The native side joins the reads with `;`: a literal cut at a NUL would
+    // run on into the next read and turn its values into SQL.
+    for (final sql in reads) {
+      refuseNul(sql, 'SQL text');
+    }
     final reset = _takeReset();
     if (reads.isEmpty) {
       if (reset) await _standaloneReset();
@@ -1149,6 +1160,9 @@ class PostgresQueryExecutor
 
   Future<void> _executePipeline(List<String> queries) async {
     _refuseIfLost();
+    for (final sql in queries) {
+      refuseNul(sql, 'SQL text');
+    }
     // A deferred BEGIN is sent standalone here rather than fused as the
     // pipeline's first query. Fusing it is a valid optimization now that
     // the pipeline primitive only rolls back an aborted transaction it

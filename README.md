@@ -278,6 +278,11 @@ dart pub add slingshot_postgres_assets
 dart build cli -o out          # out/bundle/bin/<app>, out/bundle/lib/libnative_db.*
 ```
 
+Upgrade the two together (`dart pub upgrade --tighten slingshot_postgres slingshot_postgres_assets`): the bundle
+carries the companion's library, not the driver's. Companions after 0.2.4 refuse a driver newer than their library.
+Keep the companion's lower bound above 0.2.4: the older ones accept any newer driver, possibly with no warning, and the
+solver can go back to them.
+
 Ship the whole `out/bundle/` directory. The companion is separate on purpose: any package with a build hook makes
 `dart compile exe` refuse to build the app ("'dart compile' does not support build hooks"), so apps compiled that way
 keep using the recipe above.
