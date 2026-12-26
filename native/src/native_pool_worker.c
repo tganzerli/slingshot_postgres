@@ -503,13 +503,18 @@ static int64_t execute_pipeline(native_conn_t* conn,
                               NULL,     // paramFormats
                               0         // resultFormat (text)
                               ) != 1) {
-            PQexitPipelineMode(pg);
+            // What is already queued cannot be taken back, and the next
+            // Sync on this session would commit it: give the session up.
+            // Closing it may still send what is buffered; with no Sync the
+            // server does not commit the implicit transaction. A COMMIT
+            // already queued does run, the caller's or a procedure's.
+            atomic_store(&conn->health, CONN_HEALTH_LOST);
             return WORKER_PORT_ABORTED;
         }
     }
 
     if (PQpipelineSync(pg) == 0) {
-        PQexitPipelineMode(pg);
+        atomic_store(&conn->health, CONN_HEALTH_LOST);  // as above
         return WORKER_PORT_ABORTED;
     }
 
@@ -598,7 +603,12 @@ static int64_t execute_pipeline(native_conn_t* conn,
         PQclear(r);
     }
 
-    PQexitPipelineMode(pg);
+    // Refused while anything is unread: a conn left in pipeline mode is of
+    // no use to the next statement.
+    if (PQexitPipelineMode(pg) == 0) {
+        atomic_store(&conn->health, CONN_HEALTH_LOST);
+        status = WORKER_PORT_ABORTED;
+    }
 
     // An error leaves the transaction aborted (INERROR). When the pipeline
     // opened it (the connection was idle before), roll it back here: its

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(native_db
-    VERSION 0.2.5
+    VERSION 0.2.6
     DESCRIPTION "C wrapper over libpq with Dart Native Ports for async I/O"
     LANGUAGES C
 )
@@ -96,11 +96,6 @@ if(DEFINED _export_file)
     set_target_properties(native_db PROPERTIES LINK_DEPENDS ${_export_file})
 endif()
 
-# Produces:
-#   - libnative_db.dylib (macOS)
-#   - libnative_db.so    (Linux)
-#   - native_db.dll      (Windows)
-# Loaded at runtime by dart/lib/src/native_lib_loader.dart.
 # Produces:
 #   - libnative_db.dylib (macOS)
 #   - libnative_db.so    (Linux)

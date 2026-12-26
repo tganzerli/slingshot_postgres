@@ -35,6 +35,9 @@ typedef CellDecoder = Object? Function(ffi.Pointer<ffi.Uint8> ptr, int len);
 /// `dart/lib/src/postgres/param.dart` so encode/decode round-trip.
 const int _postgresEpochUnixMicros = 946684800 * 1000000;
 
+/// The same epoch in days since the Unix epoch.
+const int _postgresEpochUnixDays = 10957;
+
 /// Decodes [bytes] (text-format from libpq) into a Dart value according
 /// to [oid].
 ///
@@ -48,11 +51,15 @@ const int _postgresEpochUnixMicros = 946684800 * 1000000;
 ///     and bit/varbit (`0` and `1`)
 ///   - `dynamic` (Map/List/etc) for json/jsonb (via [jsonDecode])
 ///   - `Uint8List` for bytea (decoded from `\x<hex>` text format) and
-///     for unknown OIDs (returned as-is)
+///     for unknown OIDs (the bytes as received, in an owned copy)
 ///   - `DateTime` for timestamp/timestamptz/date. `timestamptz` is UTC
 ///     (`isUtc: true`); `timestamp` and `date` are wall-clock without a
 ///     zone, so they come back naive (`isUtc: false`).
 ///   - `String` for uuid (canonical 8-4-4-4-12, lowercase)
+///
+/// Throws [FormatException] for a timestamp, timestamptz or date value that
+/// [DateTime] cannot hold: `infinity` / `-infinity`, or a value beyond its
+/// range (past the year 275760). The same applies to [decodeByOidBinary].
 Object decodeByOid(Uint8List bytes, int oid) {
   return switch (oid) {
     PostgresOid.boolean => bytes.isNotEmpty && bytes[0] == 0x74, // 't'
@@ -83,10 +90,11 @@ Object decodeByOid(Uint8List bytes, int oid) {
     PostgresOid.jsonb =>
       jsonDecode(utf8.decode(bytes)) as Object,
     PostgresOid.bytea => _decodeByteaHex(bytes),
-    PostgresOid.timestamp ||
+    PostgresOid.timestamp =>
+      _parseDateTimeText(_asciiString(bytes), 'timestamp'),
     PostgresOid.timestamptz =>
-      _parsePostgresTimestamp(_asciiString(bytes)),
-    PostgresOid.date => _parsePostgresDate(_asciiString(bytes)),
+      _parseDateTimeText(_asciiString(bytes), 'timestamptz'),
+    PostgresOid.date => _parseDateTimeText(_asciiString(bytes), 'date'),
     // Text-mode uuid already arrives canonical and lowercase, pure ASCII.
     PostgresOid.uuid => _asciiString(bytes),
     // Owned copy: [bytes] is a view into the PGresult and would outlive
@@ -229,16 +237,72 @@ int _hexNibble(int charCode) {
   throw FormatException('invalid hex char: $charCode');
 }
 
-/// Parses Postgres text-mode timestamp format.
+/// The error for the non-finite values of the date and time types.
+FormatException _notFinite(String type) => FormatException(
+    '$type is infinity/-infinity, which has no DateTime equivalent');
+
+bool _isInfinityText(String s) => s == 'infinity' || s == '-infinity';
+
+/// The range of [DateTime]: 100,000,000 days either side of the Unix epoch,
+/// which ends in the year 275760.
+const int _maxYear = 275760;
+const int _maxEpochDays = 100000000;
+const int _maxEpochMicros = _maxEpochDays * Duration.microsecondsPerDay;
+
+/// The error for a finite date or time value outside that range.
+FormatException _outOfRange(String type) =>
+    FormatException('$type is outside the range DateTime can represent');
+
+/// A `+hh:mm:ss` offset at the end of a `timestamptz`.
+final RegExp _offsetWithSeconds = RegExp(r'([+-])\d\d:\d\d:(\d\d)$');
+
+/// Parses the Postgres text forms of the date and time types.
 ///
 /// Expected formats:
 ///   - `timestamp`:    `2026-05-17 13:45:00[.fffffff]`
 ///   - `timestamptz`:  `2026-05-17 13:45:00[.fff]+00`
+///   - `date`:         `2026-05-17`
+///
+/// Two forms that `DateTime.parse` does not take are rewritten first:
+///   - a trailing ` BC`, on the three types: the server writes year `1 - n` as
+///     `n BC`, and [DateTime] counts 1 BC as year 0;
+///   - a `timestamptz` offset with seconds (`-03:06:28`), printed for dates
+///     before standard time.
 ///
 /// Converts to ISO-8601-ish (replace space with `T`) then `DateTime.parse`.
-DateTime _parsePostgresTimestamp(String s) {
-  final iso = s.replaceFirst(' ', 'T');
-  return DateTime.parse(iso);
+/// A `date` or `timestamp` carries no zone, so it comes back naive.
+DateTime _parseDateTimeText(String s, String type) {
+  if (_isInfinityText(s)) throw _notFinite(type);
+  final dash = s.indexOf('-');
+  final year = dash > 0 ? int.tryParse(s.substring(0, dash)) : null;
+  // Checked before parsing: on large years `DateTime.parse` overflows and
+  // returns another date without an error.
+  if (year != null && year > _maxYear) throw _outOfRange(type);
+  var text = s;
+  if (year != null && text.endsWith(' BC')) {
+    final astronomical = 1 - year;
+    text = '${astronomical < 0 ? '-' : ''}'
+        '${astronomical.abs().toString().padLeft(4, '0')}'
+        '${text.substring(dash, text.length - 3)}';
+  }
+  // The seconds of the offset are dropped from the text and applied to the
+  // parsed instant.
+  var shift = Duration.zero;
+  final offset =
+      type == 'timestamptz' ? _offsetWithSeconds.firstMatch(text) : null;
+  if (offset != null) {
+    final seconds = int.parse(offset[2]!);
+    shift = Duration(seconds: offset[1] == '-' ? seconds : -seconds);
+    text = text.substring(0, text.length - 3);
+  }
+  try {
+    final parsed = DateTime.parse(text.replaceFirst(' ', 'T'));
+    return offset == null ? parsed : parsed.add(shift);
+  } on FormatException {
+    // The limit falls in September of the last year.
+    if (year == _maxYear) throw _outOfRange(type);
+    rethrow;
+  }
 }
 
 /// Decoded type information (for diagnostic / [PostgresResultRow.typeOf]).
@@ -267,7 +331,7 @@ PostgresType decodedTypeForOid(int oid) => postgresTypeFromOid(oid);
 ///     OID, returned as a decimal `String` (text mode returns the name).
 ///   - `bit` / `varbit` (OIDs 1560 / 1562): bit count and packed bits,
 ///     expanded to the same `String` of `0` and `1` text mode returns.
-///   - Unknown OIDs: returned as raw [Uint8List] (zero-copy view).
+///   - Unknown OIDs: returned as raw [Uint8List] (an owned copy).
 Object decodeByOidBinary(Uint8List bytes, int oid) {
   return switch (oid) {
     PostgresOid.boolean => bytes.isNotEmpty && bytes[0] == 0x01,
@@ -355,10 +419,19 @@ String _uuidFromBytes(Uint8List bytes) {
 /// `binaryResult` — with no visible change in the Dart type. The text
 /// path already made the distinction, by accident of the format: the
 /// ISO-8601 offset suffix is present for `timestamptz` and absent for
-/// `timestamp` (see [_parsePostgresTimestamp]). The binary path now
+/// `timestamp` (see [_parseDateTimeText]). The binary path now
 /// matches it.
 DateTime _binaryToDateTime(Uint8List bytes, {required bool utc}) {
   final pgMicros = ByteData.sublistView(bytes).getInt64(0, Endian.big);
+  // `infinity` / `-infinity` travel as `INT64_MAX` / `INT64_MIN`.
+  if (pgMicros == 0x7FFFFFFFFFFFFFFF || pgMicros == -0x8000000000000000) {
+    throw _notFinite(utc ? 'timestamptz' : 'timestamp');
+  }
+  // Compared before adding the epoch, which could overflow int64.
+  if (pgMicros > _maxEpochMicros - _postgresEpochUnixMicros ||
+      pgMicros < -_maxEpochMicros - _postgresEpochUnixMicros) {
+    throw _outOfRange(utc ? 'timestamptz' : 'timestamp');
+  }
   final asUtc = DateTime.fromMicrosecondsSinceEpoch(
     pgMicros + _postgresEpochUnixMicros,
     isUtc: true,
@@ -366,8 +439,13 @@ DateTime _binaryToDateTime(Uint8List bytes, {required bool utc}) {
   if (utc) return asUtc;
   // Same wall-clock reading, no zone claim — mirrors what DateTime.parse
   // produces for a text `timestamp` with no offset suffix.
-  return DateTime(asUtc.year, asUtc.month, asUtc.day, asUtc.hour, asUtc.minute,
-      asUtc.second, asUtc.millisecond, asUtc.microsecond);
+  try {
+    return DateTime(asUtc.year, asUtc.month, asUtc.day, asUtc.hour,
+        asUtc.minute, asUtc.second, asUtc.millisecond, asUtc.microsecond);
+  } on ArgumentError {
+    // At the edge of the range the local zone decides whether it fits.
+    throw _outOfRange('timestamp');
+  }
 }
 
 /// Binary `numeric`: four `int16` of header, then `ndigits` base-10000
@@ -460,11 +538,6 @@ const int _numericNaN = 0xC000;
 const int _numericPosInf = 0xD000;
 const int _numericNegInf = 0xF000;
 
-/// Postgres text-mode `date`: `YYYY-MM-DD`, no time and no zone, so it
-/// decodes to local midnight with `isUtc: false` — the same shape the
-/// binary path produces.
-DateTime _parsePostgresDate(String s) => DateTime.parse(s);
-
 /// Binary `date`: **signed** int32 BE of days since 2000-01-01.
 ///
 /// Signed matters: any date before 2000-01-01 arrives negative. The two
@@ -474,9 +547,18 @@ DateTime _parsePostgresDate(String s) => DateTime.parse(s);
 DateTime _binaryToDate(Uint8List bytes) {
   final days = ByteData.sublistView(bytes).getInt32(0, Endian.big);
   if (days == 0x7FFFFFFF || days == -0x80000000) {
-    throw FormatException(
-        'date is infinity/-infinity, which has no DateTime equivalent');
+    throw _notFinite('date');
+  }
+  // Compared before building the [Duration], which overflows int64 for large
+  // day counts and would yield another date.
+  if (days > _maxEpochDays - _postgresEpochUnixDays ||
+      days < -_maxEpochDays - _postgresEpochUnixDays) {
+    throw _outOfRange('date');
   }
   final utcDay = DateTime.utc(2000, 1, 1).add(Duration(days: days));
-  return DateTime(utcDay.year, utcDay.month, utcDay.day);
+  try {
+    return DateTime(utcDay.year, utcDay.month, utcDay.day);
+  } on ArgumentError {
+    throw _outOfRange('date');
+  }
 }

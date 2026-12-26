@@ -4,6 +4,42 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.6
+
+**With `slingshot_postgres_assets`, upgrade both packages to 0.2.6.** An app built with `dart build cli` loads the
+library bundled by the companion, so an older companion keeps the native fault below, possibly with no warning: the
+ABI is the same (2.10).
+
+### Changed
+
+- **Behaviour change:** `Param.timestamp` now stores the date and time fields of the `DateTime` it is given, as its
+  documentation says. It sent the UTC instant, so in a process outside UTC a local `DateTime(2026, 1, 1, 12)` was stored
+  as another hour (15:00 at UTC-3). A `DateTime` in UTC, and a process running in UTC, store what they did before.
+  Before upgrading, if the process is outside UTC and passes local values:
+  - rows already written hold UTC, so the same column would mix both; convert them, or pass `value.toUtc()` to keep
+    writing UTC;
+  - on a `timestamptz` column, a session in UTC read the old value as the right instant; use `Param.timestamptz` there.
+
+### Fixed
+
+- Reading `infinity` or `-infinity` from a `timestamp`, `timestamptz` or `date` column throws a `FormatException` that
+  names the type and says the value is `infinity/-infinity`, in text and in binary results. Before, a binary
+  `timestamp` or `timestamptz` threw a `RangeError` and a text one `Invalid date format`, as a text `date` did; code
+  that caught the `RangeError` now gets a `FormatException`. To read such a value, cast it in the query
+  (`column::text`).
+- Reading a `timestamp`, `timestamptz` or `date` beyond what `DateTime` can represent (past the year 275760) throws a
+  `FormatException` that names the type, in text and in binary results. Before, some `date` values came back as a
+  different date with no error, and the other cases threw a `RangeError`, an `ArgumentError`, a `Time out of range` or
+  an `Invalid date format`. To read such a value, cast it in the query (`column::text`).
+- Text results now decode a `timestamptz` whose offset has seconds (`-03:06:28`, dates before standard time) and a
+  `date`, `timestamp` or `timestamptz` before Christ (`… BC`). Both threw `Invalid date format`. Years are astronomical,
+  as `DateTime` counts them: 1 BC is year 0.
+- When libpq failed to queue a statement of a pipeline (`executePipeline`, `withPipelinedTransaction`), which on a
+  working connection takes running out of memory, the connection stayed in pipeline mode: later statements on it failed,
+  and the statements already queued ran together with the next pipeline, although their call had thrown. The connection
+  is now replaced and the call throws `ConnectionLostException`; as for any lost connection, work whose `COMMIT` the call had
+  already queued, its own or inside a `CALL` to a procedure, may or may not be committed. The fix is in the native library.
+
 ## 0.2.5
 
 **With `slingshot_postgres_assets`, upgrade both packages to 0.2.5.** The companion 0.2.4+1 accepts no driver newer than

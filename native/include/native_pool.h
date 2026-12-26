@@ -67,7 +67,7 @@ typedef struct native_conn native_conn_t;
 /// 2026-11-16) the worker gave the session up with the link still up,
 /// because the statement could not be ended cleanly (the deadline hit
 /// before it was fully sent, the server did not end it within the cancel
-/// grace window, or a read failed). In both cases the statement's outcome
+/// grace window, a read failed, or a pipeline could not be queued in full). In both cases the statement's outcome
 /// is unknown and any open transaction is gone. Distinguished from
 /// `WORKER_PORT_ABORTED` because the two need different handling: a
 /// timeout leaves the session intact, a lost connection destroys it,
@@ -165,8 +165,11 @@ void pool_release(native_pool_t* pool, native_conn_t* conn);
 /// as the first result was complete, and the caller drained the rest
 /// with a blocking `PQgetResult`.
 ///
-/// Returns 1 on dispatch success, 0 if `conn` already has a pending
-/// query (slot occupied) or if `PQsendQuery` failed.
+/// Returns 1 once the statement is handed to the worker, 0 if nothing was
+/// queued: invalid argument, `conn` already has a pending query (slot
+/// occupied) or is shutting down, or an allocation failed. The worker sends
+/// the statement later; a failed `PQsendQuery` is reported on the port, as
+/// aborted.
 ///
 /// `timeout_ms` (covers every result, not just the first):
 ///   * `0` → no timeout (block forever on the libpq side).
@@ -194,8 +197,12 @@ PGresult* pool_take_pipeline_error(native_conn_t* conn, int32_t* index_out);
 /// (`PQpipelineSync`), drains every PGresult up to the Sync, keeping the
 /// first error (`pool_take_pipeline_error`), and exits pipeline mode.
 ///
-/// Returns 1 on dispatch success, 0 if the slot is occupied,
-/// `query_count <= 0`, or pipeline setup failed.
+/// Returns 1 once the statements are handed to the worker, 0 if nothing was
+/// queued: invalid argument, slot occupied, the connection is shutting down,
+/// or an allocation failed. The worker builds the pipeline and reports its
+/// failures on `port_id`. A statement or the Sync that libpq fails to queue
+/// gives the session up (`WORKER_PORT_CONN_LOST`), so that nothing left
+/// behind runs with a later call.
 ///
 /// Limitations (inherited from libpq):
 ///   * SQL statements run with the extended protocol — simple
@@ -247,9 +254,10 @@ int pool_submit_pipeline(
 ///   * `port_id`        — same delivery contract as `pool_submit_query`.
 ///   * `timeout_ms`     — same semantics as `pool_submit_query`.
 ///
-/// Returns 1 on dispatch success, 0 if the slot is occupied, the
-/// connection has been shut down, allocation failed, or `PQsendQueryParams`
-/// itself returned an error.
+/// Returns 1 once the statement is handed to the worker, 0 if nothing was
+/// queued: invalid argument, slot occupied, the connection is shutting down,
+/// or an allocation failed. The worker calls `PQsendQueryParams` and reports
+/// its failure on `port_id`.
 ///
 /// SECURITY: This is the **recommended** entry point for any SQL where
 /// values come from outside the program. Unlike `pool_submit_query`,
@@ -566,9 +574,11 @@ void pool_cancel(native_conn_t* conn);
 
 /// Tears the pool down.
 ///
-/// Signals shutdown to every worker, joins all threads (best-effort
-/// 5s deadline per thread), calls `PQfinish` on every conn, and
-/// frees the pool struct. After this returns, `pool` and every
+/// Signals shutdown to every worker, cancels what is in flight, joins all
+/// threads, calls `PQfinish` on every conn, and frees the pool struct. The
+/// join has no deadline of its own: a worker leaves at its next shutdown
+/// check, and a blocking libpq call (a cancel, the ROLLBACK after a failed
+/// pipeline) delays it for as long as the server takes to answer. After this returns, `pool` and every
 /// `native_conn_t*` derived from it are dangling.
 ///
 /// No-op on NULL.

@@ -124,9 +124,10 @@ sealed class Param {
   /// `timestamp` without time zone (OID 1114, binary int64 BE,
   /// microseconds since Postgres epoch `2000-01-01 00:00:00`).
   ///
-  /// The [value]'s `DateTime` is interpreted as wall-clock; if the
-  /// `DateTime` is local time, microseconds are taken verbatim (the
-  /// server has no TZ context for this type).
+  /// The column has no time zone, so the date and time fields of [value] are
+  /// sent as they are: a local `DateTime(2026, 1, 1, 12)` is stored as
+  /// `12:00`, and so is `DateTime.utc(2026, 1, 1, 12)`. To store an instant,
+  /// use [Param.timestamptz] on a `timestamptz` column.
   const factory Param.timestamp(DateTime value) = _ParamTimestamp;
 
   /// `timestamptz` with time zone (OID 1184, binary int64 BE,
@@ -513,7 +514,11 @@ final class _ParamTimestamp extends Param {
   int get format => 1;
   @override
   Uint8List encode() {
-    final pgMicros = value.microsecondsSinceEpoch - _postgresEpochUnixMicros;
+    // Not `value.microsecondsSinceEpoch`: for a local value that is the UTC
+    // instant, another wall clock than the one the caller wrote.
+    final wall = DateTime.utc(value.year, value.month, value.day, value.hour,
+        value.minute, value.second, value.millisecond, value.microsecond);
+    final pgMicros = wall.microsecondsSinceEpoch - _postgresEpochUnixMicros;
     final b = ByteData(8)..setInt64(0, pgMicros, Endian.big);
     return b.buffer.asUint8List();
   }

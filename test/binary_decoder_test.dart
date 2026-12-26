@@ -7,7 +7,10 @@
 library;
 
 import 'dart:convert' show utf8;
+import 'dart:ffi' as ffi;
 import 'dart:typed_data';
+
+import 'package:ffi/ffi.dart' show calloc;
 
 import 'package:slingshot_postgres/src/decoder/postgres_decoder.dart';
 import 'package:slingshot_postgres/src/decoder/postgres_numeric.dart';
@@ -357,6 +360,289 @@ void main() {
           throwsFormatException);
       expect(() => decodeByOidBinary(days(-0x80000000), PostgresOid.date),
           throwsFormatException);
+    });
+  });
+
+  group('infinity in date and time columns — a clear FormatException', () {
+    Uint8List int64(int v) => Uint8List(8)..buffer.asByteData().setInt64(0, v);
+    Uint8List int32(int v) => Uint8List(4)..buffer.asByteData().setInt32(0, v);
+    Uint8List text(String s) => Uint8List.fromList(s.codeUnits);
+
+    Matcher notFinite(String type) => throwsA(isA<FormatException>().having(
+        (e) => e.message,
+        'message',
+        '$type is infinity/-infinity, which has no DateTime equivalent'));
+
+    // int64 max and min are what the server sends for the two sentinels.
+    const binary = {
+      'infinity': 0x7FFFFFFFFFFFFFFF,
+      '-infinity': -0x8000000000000000,
+    };
+    const types = {
+      'timestamp': PostgresOid.timestamp,
+      'timestamptz': PostgresOid.timestamptz,
+    };
+
+    for (final MapEntry(key: type, value: oid) in types.entries) {
+      for (final MapEntry(key: sentinel, value: micros) in binary.entries) {
+        test('$type $sentinel, binary', () {
+          expect(() => decodeByOidBinary(int64(micros), oid), notFinite(type));
+        });
+
+        test('$type $sentinel, text', () {
+          expect(() => decodeByOid(text(sentinel), oid), notFinite(type));
+        });
+      }
+    }
+
+    for (final MapEntry(key: sentinel, value: days) in const {
+      'infinity': 0x7FFFFFFF,
+      '-infinity': -0x80000000,
+    }.entries) {
+      test('date $sentinel, text and binary give the same message', () {
+        expect(() => decodeByOid(text(sentinel), PostgresOid.date),
+            notFinite('date'));
+        expect(() => decodeByOidBinary(int32(days), PostgresOid.date),
+            notFinite('date'));
+      });
+    }
+
+    test('a text column holding the word infinity is still a String', () {
+      expect(decodeByOid(text('infinity'), PostgresOid.text), 'infinity');
+    });
+  });
+
+  group('values beyond what DateTime can represent — a FormatException', () {
+    Uint8List int64(int v) => Uint8List(8)..buffer.asByteData().setInt64(0, v);
+    Uint8List int32(int v) => Uint8List(4)..buffer.asByteData().setInt32(0, v);
+    Uint8List text(String s) => Uint8List.fromList(s.codeUnits);
+
+    Matcher outOfRange(String type) => throwsA(isA<FormatException>().having(
+        (e) => e.message,
+        'message',
+        '$type is outside the range DateTime can represent'));
+
+    // The DateTime limit is 100,000,000 days either side of the Unix epoch.
+    // PostgreSQL counts from 2000-01-01, 10,957 days later.
+    const dayMicros = 86400000000;
+    const maxDays = 100000000 - 10957;
+    const minDays = -100000000 - 10957;
+    const maxMicros = maxDays * dayMicros;
+    const minMicros = minDays * dayMicros;
+
+    test('binary timestamptz: the limits decode, one microsecond more throws',
+        () {
+      final hi = decodeByOidBinary(int64(maxMicros), PostgresOid.timestamptz)
+          as DateTime;
+      final lo = decodeByOidBinary(int64(minMicros), PostgresOid.timestamptz)
+          as DateTime;
+      expect(hi.microsecondsSinceEpoch, 8640000000000000000);
+      expect(lo.microsecondsSinceEpoch, -8640000000000000000);
+      for (final micros in [maxMicros + 1, minMicros - 1]) {
+        expect(() => decodeByOidBinary(int64(micros), PostgresOid.timestamptz),
+            outOfRange('timestamptz'));
+      }
+    });
+
+    for (final (type, oid) in const [
+      ('timestamp', PostgresOid.timestamp),
+      ('timestamptz', PostgresOid.timestamptz),
+    ]) {
+      test('binary $type far beyond the limit, up to the int64 edge', () {
+        for (final micros in [
+          maxMicros + dayMicros,
+          9223371331199999999, // the largest finite value the server sends
+          0x7FFFFFFFFFFFFFFE,
+          minMicros - dayMicros,
+          -0x7FFFFFFFFFFFFFFF,
+        ]) {
+          expect(() => decodeByOidBinary(int64(micros), oid), outOfRange(type),
+              reason: '$micros');
+        }
+      });
+
+      test('binary $type one day inside the limit still decodes', () {
+        final v = decodeByOidBinary(int64(maxMicros - dayMicros), oid);
+        expect((v as DateTime).year, 275760);
+      });
+
+      test('text $type beyond the limit', () {
+        final zone = type == 'timestamptz' ? '+00' : '';
+        for (final s in [
+          '275760-09-14 00:00:00',
+          '275761-01-01 00:00:00',
+          '294276-12-31 23:59:59.999999',
+        ]) {
+          expect(() => decodeByOid(text('$s$zone'), oid), outOfRange(type),
+              reason: s);
+        }
+      });
+
+      test('text $type one day inside the limit still decodes', () {
+        final zone = type == 'timestamptz' ? '+00' : '';
+        final v = decodeByOid(text('275760-09-12 00:00:00$zone'), oid);
+        expect((v as DateTime).year, 275760);
+      });
+    }
+
+    test('binary date beyond the limit never comes back as another date', () {
+      // 213503982 and 2145031948 (5874897-12-31) used to wrap around int64
+      // and decode to 1999-12-31 and 29357-07-04.
+      for (final days in [
+        maxDays + 1,
+        106751992,
+        213503982,
+        2145031948,
+        0x7FFFFFFE,
+        minDays - 1,
+        -0x7FFFFFFF,
+      ]) {
+        expect(() => decodeByOidBinary(int32(days), PostgresOid.date),
+            outOfRange('date'),
+            reason: '$days');
+      }
+    });
+
+    test('binary date one day inside each limit still decodes', () {
+      final hi =
+          decodeByOidBinary(int32(maxDays - 1), PostgresOid.date) as DateTime;
+      final lo =
+          decodeByOidBinary(int32(minDays + 1), PostgresOid.date) as DateTime;
+      expect(hi.year, 275760);
+      expect(lo.year, -271821);
+    });
+
+    test('text date beyond the limit never comes back as another date', () {
+      // From year 312733 on, DateTime.parse wraps around without an error.
+      for (final s in [
+        '275760-09-14',
+        '275761-01-01',
+        '312733-06-15',
+        '999999-01-01',
+        '1000000-01-01',
+        '5874897-12-31',
+      ]) {
+        expect(() => decodeByOid(text(s), PostgresOid.date), outOfRange('date'),
+            reason: s);
+      }
+    });
+
+    test('text date one day inside the limit still decodes', () {
+      final d = decodeByOid(text('275760-09-12'), PostgresOid.date) as DateTime;
+      expect([d.year, d.month, d.day], [275760, 9, 12]);
+    });
+
+    // The last day is inside the range in UTC but not in a zone west of it,
+    // where the local DateTime constructor refuses it. That branch only runs
+    // with a zone west of UTC, e.g. TZ=America/Sao_Paulo.
+    test('at the very edge a naive value decodes or throws FormatException',
+        () {
+      for (final decode in <Object Function()>[
+        () => decodeByOidBinary(int64(maxMicros), PostgresOid.timestamp),
+        () => decodeByOidBinary(int32(maxDays), PostgresOid.date),
+        () => decodeByOid(text('275760-09-13 00:00:00'), PostgresOid.timestamp),
+        () => decodeByOid(text('275760-09-13'), PostgresOid.date),
+      ]) {
+        try {
+          expect((decode() as DateTime).year, 275760);
+        } on FormatException catch (e) {
+          expect(
+              e.message, endsWith('outside the range DateTime can represent'));
+        }
+      }
+    });
+
+    test('the pointer decoders throw the same error', () {
+      void check(CellDecoder decoder, Uint8List bytes) {
+        final ptr = calloc<ffi.Uint8>(bytes.length);
+        try {
+          ptr.asTypedList(bytes.length).setAll(0, bytes);
+          expect(() => decoder(ptr, bytes.length), outOfRange('date'));
+        } finally {
+          calloc.free(ptr);
+        }
+      }
+
+      check(textDecoderForOid(PostgresOid.date), text('999999-01-01'));
+      check(binaryDecoderForOid(PostgresOid.date), int32(2145031948));
+    });
+  });
+
+  group('text dates before standard time and before Christ', () {
+    Uint8List text(String s) => Uint8List.fromList(s.codeUnits);
+    DateTime read(String s, int oid) => decodeByOid(text(s), oid) as DateTime;
+
+    test('a timestamptz offset with seconds gives the exact UTC instant', () {
+      for (final (input, expected) in [
+        ('1900-01-01 00:00:00-03:06:28', DateTime.utc(1900, 1, 1, 3, 6, 28)),
+        (
+          '1900-01-01 00:00:00.5+00:19:32',
+          DateTime.utc(1899, 12, 31, 23, 40, 28, 500)
+        ),
+        (
+          '1900-01-01 12:00:00.123456-00:36:45',
+          DateTime.utc(1900, 1, 1, 12, 36, 45, 123, 456)
+        ),
+      ]) {
+        final v = read(input, PostgresOid.timestamptz);
+        expect(v.isUtc, isTrue, reason: input);
+        expect(v, expected, reason: input);
+      }
+    });
+
+    // The server writes year `1 - n` as `n BC`: 1 BC is DateTime's year 0.
+    for (final (written, year) in const [
+      ('0001', 0),
+      ('0044', -43),
+      ('4713', -4712),
+    ]) {
+      test('$written BC is year $year', () {
+        final d = read('$written-03-15 BC', PostgresOid.date);
+        expect(d, DateTime(year, 3, 15));
+        final ts = read('$written-03-15 12:34:56.5 BC', PostgresOid.timestamp);
+        expect(ts, DateTime(year, 3, 15, 12, 34, 56, 500));
+        expect(ts.isUtc, isFalse);
+        final tz =
+            read('$written-03-15 12:00:00+00 BC', PostgresOid.timestamptz);
+        expect(tz, DateTime.utc(year, 3, 15, 12));
+      });
+    }
+
+    test('29 February of 1 BC, a leap year', () {
+      expect(read('0001-02-29 BC', PostgresOid.date), DateTime(0, 2, 29));
+    });
+
+    test('an offset with seconds followed by BC', () {
+      expect(read('0001-01-01 00:00:00-03:06:28 BC', PostgresOid.timestamptz),
+          DateTime.utc(0, 1, 1, 3, 6, 28));
+    });
+
+    test('BC text agrees with the binary path', () {
+      final days =
+          DateTime.utc(-43, 3, 15).difference(DateTime.utc(2000)).inDays;
+      final date = Uint8List(4)..buffer.asByteData().setInt32(0, days);
+      expect(read('0044-03-15 BC', PostgresOid.date),
+          decodeByOidBinary(date, PostgresOid.date));
+      final micros = DateTime.utc(-43, 3, 15, 12)
+          .difference(DateTime.utc(2000))
+          .inMicroseconds;
+      final ts = Uint8List(8)..buffer.asByteData().setInt64(0, micros);
+      expect(read('0044-03-15 12:00:00+00 BC', PostgresOid.timestamptz),
+          decodeByOidBinary(ts, PostgresOid.timestamptz));
+      expect(read('0044-03-15 12:00:00 BC', PostgresOid.timestamp),
+          decodeByOidBinary(ts, PostgresOid.timestamp));
+    });
+
+    test('the pointer decoder reads BC', () {
+      final bytes = text('0044-03-15 BC');
+      final ptr = calloc<ffi.Uint8>(bytes.length);
+      try {
+        ptr.asTypedList(bytes.length).setAll(0, bytes);
+        expect(textDecoderForOid(PostgresOid.date)(ptr, bytes.length),
+            DateTime(-43, 3, 15));
+      } finally {
+        calloc.free(ptr);
+      }
     });
   });
 

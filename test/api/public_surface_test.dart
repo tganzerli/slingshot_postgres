@@ -1,8 +1,7 @@
 /// Smoke test for the public API surface.
 ///
 /// Imports ONLY the package barrel, NOT any `src/` path. Confirms that
-/// each of the 28 symbols catalogued for the public API
-/// resolves at
+/// each symbol catalogued for the public API resolves at
 /// compile time and that the 4 removed cross-isolate message types
 /// (`QueryError`/`QueryRequest`/`QueryResult`/`WorkerResponse`) are NOT
 /// reachable from the barrel.

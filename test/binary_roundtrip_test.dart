@@ -264,6 +264,14 @@ void main() {
       expect(v.millisecond, 123);
     });
 
+    test('timestamp — a local DateTime keeps its wall clock', () async {
+      // Only tells the two apart on a machine outside UTC.
+      final ts = DateTime(2026, 1, 1, 12, 0, 5, 6, 7);
+      final v =
+          await _roundtrip(pool, 'timestamp', Param.timestamp(ts)) as DateTime;
+      expect(v, ts);
+    });
+
     test('timestamptz', () async {
       final ts = DateTime.utc(2026, 5, 23, 14, 30, 45, 123, 456);
       final v = await _roundtrip(pool, 'timestamptz', Param.timestamptz(ts))
@@ -359,6 +367,52 @@ void main() {
           await _bothFormats(pool, "'simple'::regconfig::oid::text");
       expect(t, 'simple');
       expect(b, oid);
+    });
+  });
+
+  group('infinity from the server', () {
+    Matcher notFinite(String type) => throwsA(isA<FormatException>().having(
+        (e) => e.message,
+        'message',
+        '$type is infinity/-infinity, which has no DateTime equivalent'));
+
+    for (final type in const ['timestamp', 'timestamptz', 'date']) {
+      for (final sentinel in const ['infinity', '-infinity']) {
+        for (final binary in const [false, true]) {
+          final format = binary ? 'binary' : 'text';
+          test('$type $sentinel, $format', () async {
+            final uow = PostgresUnitOfWork(pool);
+            await uow.begin();
+            try {
+              final rs = await uow.executor.execute(
+                  "SELECT '$sentinel'::$type AS v",
+                  binaryResult: binary);
+              try {
+                expect(() => rs.row(0)['v'], notFinite(type));
+              } finally {
+                rs.release();
+              }
+              // The failure is in the decoder: the connection stays usable.
+              final next = await uow.executor.execute('SELECT 1 AS v');
+              expect(next.row(0)['v'], 1);
+              next.release();
+            } finally {
+              await uow.commit();
+            }
+          });
+        }
+      }
+    }
+
+    test('arrays are not decoded, so an infinite element does not throw',
+        () async {
+      final (t, b) =
+          await _bothFormats(pool, "ARRAY['infinity'::timestamp, 'infinity']");
+      expect(t, isA<Uint8List>());
+      expect(b, isA<Uint8List>());
+      final (td, bd) = await _bothFormats(pool, "ARRAY['-infinity'::date]");
+      expect(td, isA<Uint8List>());
+      expect(bd, isA<Uint8List>());
     });
   });
 }

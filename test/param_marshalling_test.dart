@@ -244,6 +244,21 @@ void main() {
   });
 
   group('Param.timestamp / timestamptz', () {
+    test('timestamp: sends the fields of the value, not its UTC instant', () {
+      // A fake whose instant is three hours ahead of its fields, as a local
+      // DateTime in UTC-3: the test fails on a UTC machine too.
+      final value = _ShiftedDateTime(
+          DateTime.utc(2000, 1, 1, 0, 0, 1, 2, 3), const Duration(hours: 3));
+      final v = ByteData.sublistView(_encode(Param.timestamp(value)))
+          .getInt64(0, Endian.big);
+      expect(v, 1002003);
+    });
+
+    test('timestamp: local and UTC values with the same fields match', () {
+      expect(_encode(Param.timestamp(DateTime(2026, 1, 1, 12, 30, 5, 6, 7))),
+          _encode(Param.timestamp(DateTime.utc(2026, 1, 1, 12, 30, 5, 6, 7))));
+    });
+
     test('timestamp: postgres epoch (2000-01-01 UTC) → all zeros', () {
       final pgEpoch = DateTime.utc(2000, 1, 1, 0, 0, 0, 0, 0);
       final p = Param.timestamp(pgEpoch);
@@ -484,4 +499,36 @@ void main() {
       }
     });
   });
+}
+
+/// A [DateTime] whose [microsecondsSinceEpoch] is [offset] away from the one
+/// its fields would give in UTC.
+class _ShiftedDateTime implements DateTime {
+  _ShiftedDateTime(this._fields, this.offset);
+
+  final DateTime _fields;
+  final Duration offset;
+
+  @override
+  int get year => _fields.year;
+  @override
+  int get month => _fields.month;
+  @override
+  int get day => _fields.day;
+  @override
+  int get hour => _fields.hour;
+  @override
+  int get minute => _fields.minute;
+  @override
+  int get second => _fields.second;
+  @override
+  int get millisecond => _fields.millisecond;
+  @override
+  int get microsecond => _fields.microsecond;
+  @override
+  int get microsecondsSinceEpoch =>
+      _fields.microsecondsSinceEpoch + offset.inMicroseconds;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
