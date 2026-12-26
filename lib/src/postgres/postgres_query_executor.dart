@@ -88,7 +88,14 @@ class PostgresQueryExecutor
     if (portCode == WorkerPortCode.ok) return;
 
     if (portCode == WorkerPortCode.connLost) {
-      throw _lost = ConnectionLostException(sql: sql);
+      // The worker tries to reconnect before it posts the code, and libpq
+      // answers `unknown` for any connection that is not up. A library older
+      // than ABI MINOR 6 cannot tell, and `reconnected` stays false.
+      final status = _binding.poolConnTransactionStatus?.call(_conn);
+      throw _lost = ConnectionLostException(
+        sql: sql,
+        reconnected: status != null && status != PgTransactionStatus.unknown,
+      );
     }
 
     if (portCode == WorkerPortCode.aborted) {
@@ -124,6 +131,11 @@ class PostgresQueryExecutor
   /// one refused.
   bool get connectionLost => _lost != null;
   ConnectionLostException? _lost;
+
+  /// What the loss reported as [ConnectionLostException.reconnected], for the
+  /// exceptions a unit of work raises after it.
+  @internal
+  bool get lostReconnected => _lost?.reconnected ?? false;
 
   /// Set when the transaction may only be rolled back (a savepoint scope
   /// could not be undone): every later dispatch is refused, so nothing more

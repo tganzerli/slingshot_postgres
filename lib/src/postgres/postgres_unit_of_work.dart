@@ -102,8 +102,9 @@ class PostgresUnitOfWork
       // Nothing to commit over a dead socket, and pretending otherwise
       // would be the one thing this driver must never do: report a
       // commit it cannot have performed.
+      final reconnected = _executor!.lostReconnected;
       await _releaseConnection();
-      throw const ConnectionLostException(sql: 'COMMIT');
+      throw ConnectionLostException(sql: 'COMMIT', reconnected: reconnected);
     }
     if (_executor!.rollbackOnly) {
       await close();
@@ -142,8 +143,9 @@ class PostgresUnitOfWork
     if (_executor!.connectionLost) {
       // Same rule as commit(): never report a commit that cannot have
       // happened.
+      final reconnected = _executor!.lostReconnected;
       await _releaseConnection();
-      throw const ConnectionLostException(sql: 'COMMIT');
+      throw ConnectionLostException(sql: 'COMMIT', reconnected: reconnected);
     }
     final PostgresResultSet rs;
     try {
@@ -236,8 +238,9 @@ class PostgresUnitOfWork
       // could only fail. The server performs the rollback itself when
       // it notices the dropped connection — what the caller needs to
       // know is that nothing was committed, and that is already true.
+      final reconnected = _executor!.lostReconnected;
       await _releaseConnection();
-      throw const ConnectionLostException(sql: 'ROLLBACK');
+      throw ConnectionLostException(sql: 'ROLLBACK', reconnected: reconnected);
     }
     try {
       (await _sendRollback()).release();

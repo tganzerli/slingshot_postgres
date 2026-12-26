@@ -342,9 +342,11 @@ void pool_destroy(native_pool_t* pool) {
         pthread_mutex_unlock(&c->slot_mutex);
     }
 
-    // Join + close each conn. pthread_join may block if a worker is
-    // mid-query; that is bounded by the query's `timeout_ms` plus the
-    // shutdown check in the worker's poll() loop.
+    // Join + close each conn. The join has no deadline of its own: a
+    // worker leaves at its next shutdown check, with or without a query
+    // timeout, and a blocking libpq call (a cancel, the ROLLBACK after a
+    // failed pipeline, a host name lookup on reconnect) delays it for as
+    // long as the call takes.
     for (int32_t i = 0; i < pool->max_size; i++) {
         teardown_conn(&pool->conns[i]);
     }

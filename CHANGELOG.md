@@ -4,6 +4,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.7
+
+**With `slingshot_postgres_assets`, upgrade both packages to 0.2.7.** The companion 0.2.6 accepts no driver newer than
+0.2.6, so an app that depends on it stays without the fix below. The native library is the same as in 0.2.6.
+
+### Fixed
+
+- `ConnectionLostException.reconnected` is now `true` when the slot was already back as the loss was surfaced, on the
+  exception of the failed statement and on the ones `commit()`, `rollback()` and `commitWith()` raise after it. It was
+  always `false`, and `toString()` always said "slot not yet reconnected".
+
 ## 0.2.6
 
 **With `slingshot_postgres_assets`, upgrade both packages to 0.2.6.** An app built with `dart build cli` loads the

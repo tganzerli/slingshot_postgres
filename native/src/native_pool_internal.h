@@ -150,8 +150,8 @@ struct native_conn {
 PQconninfoOption* native_pool_worker_walk_options(PGconn* pg);
 
 /// Attempts a non-blocking reconnect of `conn->pg`, driven by the same
-/// `poll()` discipline the worker already uses for queries, so the
-/// shutdown budget promised by `pool_destroy` still holds.
+/// `poll()` discipline the worker already uses for queries, so its waits
+/// notice the shutdown of `pool_destroy`.
 ///
 /// Returns 1 on success (health reset to OK), 0 otherwise.
 /// Defined in `native_pool_worker.c`; only the worker may call it. The

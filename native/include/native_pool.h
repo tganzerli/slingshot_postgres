@@ -76,8 +76,8 @@ typedef struct native_conn native_conn_t;
 ///
 /// The worker has already attempted a sliced reconnect
 /// (`PQresetStart`/`PQresetPoll` driven by the worker's own `poll()`
-/// loop, so the shutdown budget of `pool_destroy` is preserved). The
-/// slot's health is recorded either way.
+/// loop, whose waits notice the shutdown of `pool_destroy`). The slot's
+/// health is recorded either way.
 ///
 /// **The submitted query is lost and is NOT retried**, by design: the
 /// protocol cannot tell "the dispatch never reached the server" from

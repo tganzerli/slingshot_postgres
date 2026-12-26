@@ -1774,14 +1774,12 @@ static int64_t execute_cached(native_conn_t* conn,
 // Link loss: detection and sliced reconnect (ABI MINOR 3)
 // ─────────────────────────────────────────────────────────────────
 //
-// Why NOT `PQreset`. The blocking variant has no check-point, so it
-// would be the only unsliced wait in this worker, and it would break
-// the promise `pool_destroy` makes in `native_pool.c` — that the join
-// is "bounded by the query's timeout_ms plus the shutdown check in the
-// worker's poll() loop". `PQresetStart`/`PQresetPoll` expose exactly
-// the sliced shape `flush_outgoing` already implements, so the reset
-// obeys `shutdown_requested` on the same ~1s granularity as everything
-// else here.
+// Why NOT `PQreset`. The blocking variant has no check-point: it would
+// not see `shutdown_requested` until it returned, and `pool_destroy`
+// joins this worker with no deadline of its own (see `native_pool.h`).
+// `PQresetStart`/`PQresetPoll` expose exactly the sliced shape
+// `flush_outgoing` already implements, so the waits of the reset obey
+// `shutdown_requested` on the same ~1s granularity.
 //
 // Only the worker may call this: it touches `conn->pg`, and this worker
 // is the single thread libpq §32.21 allows to do so.

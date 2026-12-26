@@ -1,5 +1,6 @@
 /// A TCP proxy between the pool and the server that can stop reading what
-/// the client sends, so that a large statement never gets fully sent.
+/// the client sends, so that a large statement never gets fully sent, or
+/// refuse new connections, so that a reconnect fails.
 library;
 
 import 'dart:async';
@@ -53,9 +54,12 @@ final class StallProxy {
   /// Reads again; what was held goes to the server.
   Future<void> resume() => _send(false);
 
+  /// Refuses every later connection; the ones open now keep going.
+  Future<void> refuse() => _send(null);
+
   void close() => _isolate.kill(priority: Isolate.immediate);
 
-  Future<void> _send(bool stall) async {
+  Future<void> _send(bool? stall) async {
     final done = ReceivePort();
     _commands.send((stall, done.sendPort));
     await done.first;
@@ -94,9 +98,11 @@ final class StallProxy {
     });
 
     final commands = ReceivePort();
-    commands.listen((message) {
-      final (stall, done) = message as (bool, SendPort);
-      if (stall) {
+    commands.listen((message) async {
+      final (stall, done) = message as (bool?, SendPort);
+      if (stall == null) {
+        await listener.close();
+      } else if (stall) {
         for (final s in fromClients.difference(stalled)) {
           s.pause();
           stalled.add(s);
