@@ -609,7 +609,8 @@ class PostgresBinding {
       int timeoutMs)? poolSubmitBatch;
 
   /// Sends a libpq CancelRequest for any in-flight query on `conn`.
-  /// Fire-and-forget. Thread-safe. Idempotent on idle.
+  /// Thread-safe. Does nothing on an idle conn. Blocks the caller until the
+  /// server takes the request, at most 5 s; past that the session is given up.
   ///
   /// ABI MAJOR 2: replaces MAJOR 1 `cancel_query(PGconn*)` with the
   /// pool's opaque handle.

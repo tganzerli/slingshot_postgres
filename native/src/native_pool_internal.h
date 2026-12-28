@@ -103,6 +103,13 @@ struct native_conn {
     // worker re-attempts the reset before executing on it.
     _Atomic int health;                // CONN_HEALTH_*
 
+    // ── Dropped session ──
+    // Set when something sent to the session may still be on its way (a
+    // cancel left behind, a ROLLBACK that did not finish). Written under
+    // `cancel_mutex`; cleared by the reset, or by `pool_release`, which
+    // turns it into CONN_HEALTH_LOST.
+    _Atomic int session_dropped;
+
     // ── Reconnect over several hosts ──
     // Resolved options of the first connection, kept only when
     // `native_pool_worker_reset` walks the hosts itself; NULL otherwise.
@@ -158,6 +165,16 @@ PQconninfoOption* native_pool_worker_walk_options(PGconn* pg);
 /// worker owns `conn->pg` while an operation is in flight (libpq §32.21);
 /// between operations `poll_result` reads it from the caller's thread.
 int native_pool_worker_reset(native_conn_t* conn);
+
+/// PQcancel on a thread of its own, waited for at most 5 s. Returns 1 when
+/// it is over and `cancel` is the caller's again (also when no thread could
+/// be started and nothing was sent), 0 when it was left behind: the thread
+/// owns `cancel` and frees it. Defined in `native_pool_worker.c`.
+int native_pool_send_cancel(PGcancel* cancel);
+
+/// Marks the session of generation `gen` as dropped; does nothing when the
+/// slot has moved to another one. Any thread.
+void native_pool_drop_session(native_conn_t* conn, uint32_t gen);
 
 /// Pool state. Owns the connection array, the global free-list
 /// mutex/condvar, and the default acquire deadline.

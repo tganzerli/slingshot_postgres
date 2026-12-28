@@ -161,6 +161,7 @@ static int init_conn(native_conn_t* conn,
     conn->chain_tail = NULL;
     atomic_init(&conn->shutdown_requested, 0);
     atomic_init(&conn->health, CONN_HEALTH_OK);
+    atomic_init(&conn->session_dropped, 0);
     stmt_cache_init(&conn->stmts);
 
     conn->walk_opts = NULL;
@@ -330,13 +331,12 @@ void pool_destroy(native_pool_t* pool) {
 
     atomic_store(&pool->shutting_down, 1);
 
-    // Signal every worker so it observes the shutdown flag, and
-    // send a libpq cancel to short-circuit any in-flight query that
-    // would otherwise wait for the worker's 1s shutdown-poll tick.
+    // Signal every worker so it observes the shutdown flag. A worker with a
+    // query in flight sees it within its 1s shutdown-poll tick and cancels;
+    // the workers do so side by side, so the waits do not add up.
     for (int32_t i = 0; i < pool->max_size; i++) {
         native_conn_t* c = &pool->conns[i];
         atomic_store(&c->shutdown_requested, 1);
-        pool_cancel(c);
         pthread_mutex_lock(&c->slot_mutex);
         pthread_cond_signal(&c->slot_cond);
         pthread_mutex_unlock(&c->slot_mutex);
@@ -344,9 +344,8 @@ void pool_destroy(native_pool_t* pool) {
 
     // Join + close each conn. The join has no deadline of its own: a
     // worker leaves at its next shutdown check, with or without a query
-    // timeout, and a blocking libpq call (a cancel, the ROLLBACK after a
-    // failed pipeline, a host name lookup on reconnect) delays it for as
-    // long as the call takes.
+    // timeout. Its cancel is bounded; a blocking libpq call (a host name
+    // lookup on reconnect) still delays it for as long as the call takes.
     for (int32_t i = 0; i < pool->max_size; i++) {
         teardown_conn(&pool->conns[i]);
     }
@@ -467,6 +466,14 @@ void pool_release(native_pool_t* pool, native_conn_t* conn) {
     // health flag is deliberately NOT cleared here — only a successful
     // `native_pool_worker_reset` clears it, from the worker thread that
     // owns `conn->pg`.
+
+    // A dropped session is told to the borrow that had it, not to the next
+    // one: here it only becomes a slot to reset before use.
+    pthread_mutex_lock(&conn->cancel_mutex);
+    if (atomic_exchange(&conn->session_dropped, 0)) {
+        atomic_store(&conn->health, CONN_HEALTH_LOST);
+    }
+    pthread_mutex_unlock(&conn->cancel_mutex);
 
     pthread_mutex_lock(&pool->mutex);
     conn->in_use = 0;
@@ -913,6 +920,11 @@ int pool_conn_transaction_status(native_conn_t* conn) {
 
 void pool_cancel(native_conn_t* conn) {
     if (conn == NULL) return;
+    pthread_mutex_lock(&conn->slot_mutex);
+    int busy = conn->slot_filled;
+    pthread_mutex_unlock(&conn->slot_mutex);
+    if (!busy) return;  // nothing to cancel
+
     // Take the PGcancel out rather than hold the lock across PQcancel, which
     // blocks: the worker would wait for it to start a reconnect. None to take
     // means there is no session to cancel in (reconnecting) or a cancel is
@@ -924,8 +936,11 @@ void pool_cancel(native_conn_t* conn) {
     pthread_mutex_unlock(&conn->cancel_mutex);
     if (cancel == NULL) return;
 
-    char errbuf[256];
-    PQcancel(cancel, errbuf, sizeof(errbuf));
+    if (!native_pool_send_cancel(cancel)) {
+        // Left behind, and the handle with it.
+        native_pool_drop_session(conn, gen);
+        return;
+    }
 
     pthread_mutex_lock(&conn->cancel_mutex);
     if (gen == conn->cancel_gen) {

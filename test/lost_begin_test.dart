@@ -89,6 +89,8 @@ void main() {
             const PgBatchQuery(r'SELECT $1', [Param.int4(1)]),
             const PgBatchQuery(r'SELECT $1', [_bad]),
           ]),
+      'too many parameters': (e) =>
+          _sql(e, 'SELECT 1', List.filled(65536, const Param.int4(1))),
     };
 
     for (final MapEntry(key: name, value: fail) in failures.entries) {
@@ -112,23 +114,6 @@ void main() {
         expect(await rows(), '1');
       });
     }
-
-    check('libpq refuses to send (too many parameters)', () async {
-      final uow = PostgresUnitOfWork(pool);
-      await uow.begin();
-      await expectLater(
-          _sql(uow.executor, 'SELECT 1',
-              List.filled(70000, const Param.int4(1))),
-          throwsA(isA<QueryFailedException>()));
-      try {
-        await _sql(uow.executor, _insert);
-      } on QueryFailedException {
-        // An aborted transaction is as good: nothing gets written.
-      }
-      await uow.rollback();
-      await uow.close();
-      expect(await rows(), '0');
-    });
 
     check('timeout on the first statement', () async {
       final leased = await pool.acquire();

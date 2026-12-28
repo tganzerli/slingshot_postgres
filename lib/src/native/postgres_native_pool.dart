@@ -296,8 +296,9 @@ class NativeConn {
     }
   }
 
-  /// Fire-and-forget cancel for any in-flight query on this conn.
-  /// Thread-safe on the C side. Idempotent on idle.
+  /// Cancels the query in flight on this conn, if any. Blocks until the server
+  /// takes the request, at most 5 s; past that the session is given up and the
+  /// query, or the next one of this borrow, reports the connection lost.
   void cancel() {
     if (_released) return;
     _pool.binding.poolCancel(_ptr);

@@ -8,6 +8,12 @@
 /// but with N=1 socket per worker — eliminates the O(n) fan-out
 /// that motivated the refactor.
 
+// The build asks for POSIX only, which hides
+// pthread_cond_timedwait_relative_np on macOS.
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
 #include "native_pool.h"
 #include "native_pool_internal.h"
 
@@ -58,6 +64,12 @@ static void compute_deadline(struct timespec* out, int64_t timeout_ms) {
         out->tv_sec  += 1;
         out->tv_nsec -= 1000000000L;
     }
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 // Returns the number of milliseconds remaining until `deadline`.
@@ -118,14 +130,168 @@ static void replace_cancel(native_conn_t* conn, PGcancel* next) {
     PQfreeCancel(old);
 }
 
-// Best-effort PQcancel via libpq's thread-safe interface.
-static void issue_cancel(PGconn* pg) {
-    PGcancel* cancel = PQgetCancel(pg);
-    if (cancel != NULL) {
-        char errbuf[256];
-        PQcancel(cancel, errbuf, sizeof(errbuf));
-        PQfreeCancel(cancel);
+// ─────────────────────────────────────────────────────────────────
+// Bounded cancel
+// ─────────────────────────────────────────────────────────────────
+//
+// PQcancel opens a connection of its own and blocks until the server closes
+// it, with no deadline: against a server that stopped answering it never
+// returns. It runs on a thread of its own, which the caller waits for no
+// longer than PREFIXED_CANCEL_GRACE_MS. A PGcancel is independent of the
+// PGconn, so the thread touches nothing of the pool.
+
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t done_cond;
+    PGcancel* cancel;
+    int done;       // PQcancel returned
+    int abandoned;  // nobody waits any more: the thread frees `cancel`
+    int refs;       // caller and thread; the last one frees the job
+} cancel_job_t;
+
+// Drops one reference. Called with `mutex` held, which it releases.
+static void cancel_job_release(cancel_job_t* job) {
+    int last = --job->refs == 0;
+    pthread_mutex_unlock(&job->mutex);
+    if (!last) return;
+    pthread_cond_destroy(&job->done_cond);
+    pthread_mutex_destroy(&job->mutex);
+    free(job);
+}
+
+static void* cancel_job_main(void* arg) {
+    cancel_job_t* job = (cancel_job_t*)arg;
+    char errbuf[256];
+    PQcancel(job->cancel, errbuf, sizeof(errbuf));
+    pthread_mutex_lock(&job->mutex);
+    job->done = 1;
+    if (job->abandoned) PQfreeCancel(job->cancel);
+    pthread_cond_signal(&job->done_cond);
+    cancel_job_release(job);
+    return NULL;
+}
+
+// A condition variable whose timed wait follows the monotonic clock. macOS
+// has no condattr clock; it waits for a relative time instead.
+static int cancel_cond_init(pthread_cond_t* cond) {
+#ifdef __APPLE__
+    return pthread_cond_init(cond, NULL);
+#else
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) != 0) return -1;
+    int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    if (rc == 0) rc = pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+    return rc;
+#endif
+}
+
+// Starts the thread, detached. Returns NULL when it cannot.
+static cancel_job_t* cancel_job_start(PGcancel* cancel) {
+    cancel_job_t* job = (cancel_job_t*)calloc(1, sizeof(*job));
+    if (job == NULL) return NULL;
+    job->cancel = cancel;
+    job->refs = 2;
+    if (pthread_mutex_init(&job->mutex, NULL) != 0) {
+        free(job);
+        return NULL;
     }
+    if (cancel_cond_init(&job->done_cond) != 0) {
+        pthread_mutex_destroy(&job->mutex);
+        free(job);
+        return NULL;
+    }
+    pthread_attr_t attr;
+    pthread_t thread;
+    int rc = pthread_attr_init(&attr);
+    if (rc == 0) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        rc = pthread_create(&thread, &attr, cancel_job_main, job);
+        pthread_attr_destroy(&attr);
+    }
+    if (rc != 0) {
+        pthread_cond_destroy(&job->done_cond);
+        pthread_mutex_destroy(&job->mutex);
+        free(job);
+        return NULL;
+    }
+    return job;
+}
+
+int native_pool_send_cancel(PGcancel* cancel) {
+    // Without a thread the request is not sent: never fall back to the
+    // call that may not return.
+    cancel_job_t* job = cancel_job_start(cancel);
+    if (job == NULL) return 1;
+
+    int64_t end = monotonic_ms() + PREFIXED_CANCEL_GRACE_MS;
+    pthread_mutex_lock(&job->mutex);
+    while (!job->done) {
+        int64_t left = end - monotonic_ms();
+        if (left <= 0) break;
+#ifdef __APPLE__
+        struct timespec wait = {left / 1000, (left % 1000) * 1000000L};
+        pthread_cond_timedwait_relative_np(&job->done_cond, &job->mutex,
+                                           &wait);
+#else
+        struct timespec until = {end / 1000, (end % 1000) * 1000000L};
+        pthread_cond_timedwait(&job->done_cond, &job->mutex, &until);
+#endif
+        // Timed out or woken: `done` is read again above.
+    }
+    int done = job->done;
+    job->abandoned = !done;
+    cancel_job_release(job);
+    return done;
+}
+
+// ─────────────────────────────────────────────────────────────────
+// Dropped session
+// ─────────────────────────────────────────────────────────────────
+//
+// A session is dropped when something sent to it may still be on its way: a
+// cancel left behind, which would hit whatever runs next, or a ROLLBACK that
+// did not finish. It runs nothing more; the worker reconnects and reports the
+// loss once, on the job in flight or else on the next one of the borrow.
+
+void native_pool_drop_session(native_conn_t* conn, uint32_t gen) {
+    pthread_mutex_lock(&conn->cancel_mutex);
+    if (gen == conn->cancel_gen) atomic_store(&conn->session_dropped, 1);
+    pthread_mutex_unlock(&conn->cancel_mutex);
+}
+
+// The worker's own session: only the worker changes `cancel_gen`.
+static void drop_session(native_conn_t* conn) {
+    native_pool_drop_session(conn, conn->cancel_gen);
+}
+
+// Ends the session as far as `pool_cancel` is concerned, before a reset.
+static void end_session(native_conn_t* conn) {
+    pthread_mutex_lock(&conn->cancel_mutex);
+    PGcancel* old = conn->cancel;
+    conn->cancel = NULL;
+    conn->cancel_gen++;
+    atomic_store(&conn->session_dropped, 0);
+    pthread_mutex_unlock(&conn->cancel_mutex);
+    PQfreeCancel(old);
+}
+
+// True when a wait of the current job must end.
+static int must_stop(native_conn_t* conn) {
+    return atomic_load(&conn->shutdown_requested) ||
+           atomic_load(&conn->session_dropped);
+}
+
+// Best-effort cancel of the statement running on the worker's session. When
+// the request is left behind the session is dropped, which `must_stop` sees.
+static void issue_cancel(native_conn_t* conn) {
+    PGcancel* cancel = PQgetCancel(conn->pg);
+    if (cancel == NULL) return;
+    if (!native_pool_send_cancel(cancel)) {
+        drop_session(conn);
+        return;
+    }
+    PQfreeCancel(cancel);
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -157,15 +323,15 @@ static int64_t flush_outgoing(native_conn_t* conn,
         if (f < 0)  return WORKER_PORT_ABORTED;  // write error
 
         // f == 1: buffer not yet drained — wait, don't spin.
-        if (atomic_load(&conn->shutdown_requested)) {
-            issue_cancel(pg);
+        if (must_stop(conn)) {
+            if (atomic_load(&conn->shutdown_requested)) issue_cancel(conn);
             return WORKER_PORT_ABORTED;
         }
 
         int wait_ms = next_wait_ms(has_deadline, deadline);
         if (wait_ms == 0) {
             // Wall-clock deadline expired while sending.
-            issue_cancel(pg);
+            issue_cancel(conn);
             return WORKER_PORT_ABORTED;
         }
 
@@ -213,16 +379,16 @@ static int64_t flush_outgoing(native_conn_t* conn,
 // lost link, a COPY state) it flags the slot CONN_HEALTH_LOST and returns
 // 0; worker_classify_failure then reconnects the slot and reports the
 // statement as lost, so the caller's transaction is known to be gone.
-// `issue_cancel` itself is a blocking PQcancel: with the server
-// unreachable it can outlast the grace window.
+// With the server unreachable the cancel is left behind after the same
+// window and the session is dropped, which ends the drain at once.
 static int cancel_and_drain(native_conn_t* conn, PGconn* pg, int sock,
                             int pipeline_syncs) {
     struct timespec grace;
     compute_deadline(&grace, PREFIXED_CANCEL_GRACE_MS);
-    issue_cancel(pg);
+    issue_cancel(conn);
     int syncs = 0;
     while (1) {
-        if (atomic_load(&conn->shutdown_requested)) {
+        if (must_stop(conn)) {
             atomic_store(&conn->health, CONN_HEALTH_LOST);
             return 0;
         }
@@ -301,8 +467,8 @@ static int64_t drain_into_chain(native_conn_t* conn,
     int have_error = 0;
     int link_lost = 0;
     while (1) {
-        if (atomic_load(&conn->shutdown_requested)) {
-            issue_cancel(pg);
+        if (must_stop(conn)) {
+            if (atomic_load(&conn->shutdown_requested)) issue_cancel(conn);
             native_pool_free_result_chain(conn);
             return WORKER_PORT_ABORTED;
         }
@@ -465,6 +631,40 @@ static int64_t execute_single(native_conn_t* conn,
     return drain_into_chain(conn, pg, sock, has_deadline, &deadline, 1);
 }
 
+// The `ROLLBACK` of a pipeline that failed, under a deadline of its own and
+// without blocking. Returns 0 when it did not finish; no cancel is sent, the
+// caller drops the session and the server rolls back with it.
+static int bounded_rollback(native_conn_t* conn, PGconn* pg, int sock) {
+    if (PQsendQuery(pg, "ROLLBACK") != 1) return 0;
+    struct timespec deadline;
+    compute_deadline(&deadline, PREFIXED_CANCEL_GRACE_MS);
+    int flushed = 0;
+    while (1) {
+        if (must_stop(conn)) return 0;
+        if (!flushed) {
+            int f = PQflush(pg);
+            if (f < 0) return 0;
+            flushed = f == 0;
+        }
+        if (flushed && !PQisBusy(pg)) {
+            PGresult* r = PQgetResult(pg);
+            if (r == NULL) return 1;
+            PQclear(r);
+            continue;
+        }
+        int wait_ms = next_wait_ms(1, &deadline);
+        if (wait_ms == 0) return 0;
+        short events = flushed ? POLLIN : (POLLIN | POLLOUT);
+        short got = 0;
+        int rc = wait_socket(sock, events, wait_ms, &got);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (rc > 0 && (got & ~POLLOUT) && PQconsumeInput(pg) == 0) return 0;
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────
 // Pipeline execution path
 // ─────────────────────────────────────────────────────────────────
@@ -536,8 +736,8 @@ static int64_t execute_pipeline(native_conn_t* conn,
     int64_t status = WORKER_PORT_OK;
 
     while (!synced) {
-        if (atomic_load(&conn->shutdown_requested)) {
-            issue_cancel(pg);
+        if (must_stop(conn)) {
+            if (atomic_load(&conn->shutdown_requested)) issue_cancel(conn);
             atomic_store(&conn->health, CONN_HEALTH_LOST);
             status = WORKER_PORT_ABORTED;
             break;
@@ -615,9 +815,9 @@ static int64_t execute_pipeline(native_conn_t* conn,
     // own COMMIT was skipped. A transaction the caller already held stays
     // theirs, aborted: rolling it back would let their next statement run
     // in autocommit.
-    if (before == PQTRANS_IDLE && PQtransactionStatus(pg) == PQTRANS_INERROR) {
-        PGresult* rb = PQexec(pg, "ROLLBACK");
-        if (rb != NULL) PQclear(rb);
+    if (before == PQTRANS_IDLE && PQtransactionStatus(pg) == PQTRANS_INERROR &&
+        !must_stop(conn) && !bounded_rollback(conn, pg, sock)) {
+        drop_session(conn);
     }
 
     return status;
@@ -665,6 +865,10 @@ static int64_t execute_single_params(native_conn_t* conn,
                           param_lengths,
                           param_formats,
                           result_format) != 1) {
+        // libpq builds this request message by message and keeps the ones it
+        // had finished: they would go out ahead of the next statement. Give
+        // the session up.
+        atomic_store(&conn->health, CONN_HEALTH_LOST);
         return WORKER_PORT_ABORTED;
     }
 
@@ -929,8 +1133,6 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
         return WORKER_PORT_ABORTED;
     }
 
-    // Once something is queued: always Sync and drain, so the conn leaves
-    // pipeline mode clean even if a later statement failed to queue.
     int32_t nt = 0;
     uint32_t queued = 0;
     int64_t status = WORKER_PORT_OK;
@@ -951,8 +1153,10 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
             np_idx[nt++] = -1;
         }
     }
-    if (nt == 0) {
-        PQexitPipelineMode(pg);  // nothing queued
+    // A queued statement cannot be taken back, and a Sync would run it although
+    // the call fails: give the session up, which drops it (k163).
+    if (status != WORKER_PORT_OK) {
+        atomic_store(&conn->health, CONN_HEALTH_LOST);
         PP_FREE();
         return WORKER_PORT_ABORTED;
     }
@@ -979,14 +1183,16 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
         return WORKER_PORT_ABORTED;
     }
 
-    int cancelled = (status != WORKER_PORT_OK);
+    int cancelled = 0;
     int synced = 0;
     int copy_hit = 0;
     int32_t ki = 0;
     PGresult* parse_err = NULL;  // a named prefix's failed Parse (MINOR 10)
     while (!synced) {
-        if (atomic_load(&conn->shutdown_requested)) {
-            issue_cancel(pg);
+        if (must_stop(conn)) {
+            if (atomic_load(&conn->shutdown_requested) && !cancelled) {
+                issue_cancel(conn);
+            }
             status = WORKER_PORT_ABORTED;
             break;
         }
@@ -995,7 +1201,7 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
             int wait_ms = next_wait_ms(has_deadline, &deadline);
             if (wait_ms == 0) {
                 if (cancelled) break;  // grace expired without the Sync
-                issue_cancel(pg);
+                issue_cancel(conn);
                 cancelled = 1;
                 status = WORKER_PORT_ABORTED;
                 has_deadline = 1;
@@ -1172,8 +1378,10 @@ static int exec_bounded(native_conn_t* conn, const char* sql,
         return 0;
     }
     while (1) {
-        if (atomic_load(&conn->shutdown_requested)) {
-            issue_cancel(pg);
+        if (must_stop(conn)) {
+            if (atomic_load(&conn->shutdown_requested) && !cancelled) {
+                issue_cancel(conn);
+            }
             atomic_store(&conn->health, CONN_HEALTH_LOST);
             return 0;
         }
@@ -1184,7 +1392,7 @@ static int exec_bounded(native_conn_t* conn, const char* sql,
                     atomic_store(&conn->health, CONN_HEALTH_LOST);
                     return 0;
                 }
-                issue_cancel(pg);
+                issue_cancel(conn);
                 cancelled = 1;
                 has_deadline = 1;
                 compute_deadline(&deadline, PREFIXED_CANCEL_GRACE_MS);
@@ -1350,16 +1558,6 @@ static int64_t cached_pipeline(native_conn_t* conn,
             expected_syncs++;
         }
     }
-    if (status != WORKER_PORT_OK && nk > 0 && STMT_USE_CLOSE) {
-        // Close queued before the failed one still need their Sync.
-        if (PQpipelineSync(pg) == 0) {
-            PQexitPipelineMode(pg);
-            atomic_store(&conn->health, CONN_HEALTH_LOST);
-            CP_FREE();
-            return WORKER_PORT_ABORTED;
-        }
-        expected_syncs++;
-    }
     // Once on the wire (or failed to go), the names are done with: a name
     // whose close did not run stays on the server until the session ends.
     if (n_close > 0) stmt_cache_pending_clear(c);
@@ -1400,6 +1598,15 @@ static int64_t cached_pipeline(native_conn_t* conn,
         kitem[nk] = i;
         kinds[nk++] = K_QUERY;
     }
+    // A failed send, a Close included, gives the session up as in
+    // execute_prefixed_params: no Sync goes after what is already queued. The
+    // chain may hold the prefixes' results (a retry).
+    if (status != WORKER_PORT_OK) {
+        atomic_store(&conn->health, CONN_HEALTH_LOST);
+        CP_FREE();
+        native_pool_free_result_chain(conn);
+        return WORKER_PORT_ABORTED;
+    }
     if (nk > seg2_start) {
         if (PQpipelineSync(pg) == 0) {
             PQexitPipelineMode(pg);
@@ -1409,13 +1616,6 @@ static int64_t cached_pipeline(native_conn_t* conn,
         }
         expected_syncs++;
     }
-    if (expected_syncs == 0) {
-        // Nothing went out at all.
-        PQexitPipelineMode(pg);
-        CP_FREE();
-        return WORKER_PORT_ABORTED;
-    }
-
     int has_deadline = (timeout_ms > 0);
     struct timespec deadline;
     if (has_deadline) compute_deadline(&deadline, timeout_ms);
@@ -1430,14 +1630,16 @@ static int64_t cached_pipeline(native_conn_t* conn,
         return WORKER_PORT_ABORTED;
     }
 
-    int cancelled = (status != WORKER_PORT_OK);
+    int cancelled = 0;
     int copy_hit = 0;
     int syncs = 0;
     int32_t ki = 0;
     PGresult* nparse_err = NULL;  // a named prefix's failed Parse (MINOR 10)
     while (syncs < expected_syncs) {
-        if (atomic_load(&conn->shutdown_requested)) {
-            issue_cancel(pg);
+        if (must_stop(conn)) {
+            if (atomic_load(&conn->shutdown_requested) && !cancelled) {
+                issue_cancel(conn);
+            }
             status = WORKER_PORT_ABORTED;
             break;
         }
@@ -1446,7 +1648,7 @@ static int64_t cached_pipeline(native_conn_t* conn,
             int wait_ms = next_wait_ms(has_deadline, &deadline);
             if (wait_ms == 0) {
                 if (cancelled) break;  // grace expired without the Sync
-                issue_cancel(pg);
+                issue_cancel(conn);
                 cancelled = 1;
                 status = WORKER_PORT_ABORTED;
                 has_deadline = 1;
@@ -1663,6 +1865,13 @@ static int64_t execute_batch(native_conn_t* conn,
             }
         }
         int flush = c->n_pending > 0 && pending_close_allowed(conn->pg);
+        // A cancel left behind since the last wait: nothing more goes to
+        // this session, a retry included.
+        if (atomic_load(&conn->session_dropped)) {
+            native_pool_free_result_chain(conn);
+            free(items);
+            return WORKER_PORT_ABORTED;
+        }
 
         int64_t status = cached_pipeline(conn, pfx, npfx, flush, items,
                                          n_items, result_format, timeout_ms);
@@ -1796,12 +2005,6 @@ static int64_t execute_cached(native_conn_t* conn,
 // the first connection.
 
 #define WORKER_RESET_BUDGET_MS ((int64_t)5000)
-
-static int64_t monotonic_ms(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-}
 
 static const char* option_value(const PQconninfoOption* opts,
                                 const char* keyword) {
@@ -1980,7 +2183,7 @@ int native_pool_worker_reset(native_conn_t* conn) {
     // it — is gone from here on, whether or not the reset succeeds.
     stmt_cache_clear(&conn->stmts);
     conn->named_ready = 0;  // ABI MINOR 10: the named prefixes too
-    replace_cancel(conn, NULL);
+    end_session(conn);
 
     // On failure, either way, the conn stays marked LOST and the next
     // acquire of this slot will try again.
@@ -2027,6 +2230,9 @@ static int64_t worker_classify_failure(native_conn_t* conn) {
         // The pool is closing: no point opening a fresh session to throw
         // it away. The slot is torn down after this job.
         return WORKER_PORT_ABORTED;
+    }
+    if (atomic_load(&conn->session_dropped)) {
+        atomic_store(&conn->health, CONN_HEALTH_LOST);
     }
     if (atomic_load(&conn->health) == CONN_HEALTH_LOST) {
         // A path gave the session up with the link still up (a statement
@@ -2107,6 +2313,14 @@ void* native_pool_worker_main(void* arg) {
         // picks such a slot when no healthy one is free, so this costs
         // nothing on the happy path.
         int64_t status;
+        if (atomic_load(&conn->session_dropped)) {
+            // Dropped after the last job answered: this one belongs to the
+            // same borrow, so it must not run on a fresh session.
+            atomic_store(&conn->health, CONN_HEALTH_LOST);
+            native_pool_worker_reset(conn);
+            status = WORKER_PORT_CONN_LOST;
+            goto notify;
+        }
         if (atomic_load(&conn->health) != CONN_HEALTH_OK &&
             !native_pool_worker_reset(conn)) {
             status = WORKER_PORT_CONN_LOST;

@@ -4,6 +4,51 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.2.8
+
+**With `slingshot_postgres_assets`, upgrade both packages to 0.2.8.** The fixes are in the native library. An app built
+with `dart build cli` loads the one bundled by the companion, so an older companion keeps the faults below, possibly with
+no warning: the ABI is the same (2.10). If you build the library yourself, rebuild it.
+
+**Behaviour changes**, detailed below:
+
+- A statement libpq fails to send (in a batch, with parameters, or carrying a deferred `BEGIN` or session reset) now
+  throws `ConnectionLostException` and costs the session, so an open transaction is rolled back.
+- Against a server that stops answering, the cancel request and the `ROLLBACK` of a failed pipeline now wait at most
+  5 s, then the session is given up and `ConnectionLostException` can be thrown where the call used to hang. A query
+  with no timeout, the default, still waits for as long as the server is silent.
+- More than 65535 parameters now throws `ArgumentError`.
+
+### Fixed
+
+- A statement that libpq fails to send no longer gets the ones queued before it committed. It happened in
+  `executeBatch`, `commitWith`, `commitWithLeading` and in statements carrying a deferred `BEGIN` or session reset: the
+  call threw, but earlier statements of a batch were still committed (in autocommit, or by a later `commit()` of the
+  transaction), and the session could be left inside a transaction. The session is now given up and the call throws
+  `ConnectionLostException`. As with any lost connection, a `COMMIT` that was itself part of the batch and was queued
+  before the failure may still run.
+
+- A parameterised statement that libpq fails to send now gives the session up too. With no `BEGIN` or session reset
+  pending and the statement cache off, the call threw `QueryFailedException` (or `QueryTimeoutException` with a
+  timeout) and kept the connection, although part of the request could be left in libpq's buffer: the next statement
+  could then get the failed one's error, or never return. The call now throws `ConnectionLostException`, the session
+  reconnects and an open transaction is rolled back.
+
+- A server that stops answering no longer holds the pool through a cancel or a `ROLLBACK`. The cancel request libpq
+  sends blocks with no deadline of its own, so a query timeout never fired, `poolCancel` and `close()` did not return,
+  even with every connection idle, and the `ROLLBACK` after a failed pipeline waited forever. Each now waits up to 5 s.
+  A session whose cancel or `ROLLBACK` did not finish runs nothing else: the query in flight, or the next statement of
+  the same borrow, throws `ConnectionLostException`. Against a silent server, a query with a timeout fails after the
+  timeout plus up to 5 s for the cancel and 5 s for the reconnect. The host name lookup of a reconnect is not bounded by
+  any of these.
+
+### Changed
+
+- A cancel the server takes more than 5 s to accept now costs the session.
+- A statement with more than 65535 parameters, the most PostgreSQL accepts, is now refused with `ArgumentError` before
+  anything is sent. It used to throw `QueryFailedException` (`QueryTimeoutException` when a timeout was set), and in a
+  batch the statements before it ran.
+
 ## 0.2.7
 
 **With `slingshot_postgres_assets`, upgrade both packages to 0.2.7.** The companion 0.2.6 accepts no driver newer than

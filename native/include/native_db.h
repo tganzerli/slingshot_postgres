@@ -112,6 +112,9 @@ PGconn* connect_db(const char* conninfo);
 /// `clear_result` on every non-NULL return. Returns NULL when no more
 /// results are pending.
 ///
+/// Only after a job that leaves results (not after a pipeline, whose
+/// `ROLLBACK` may still be on its way: the call would block on it).
+///
 /// ABI MAJOR 2: first parameter changed from `PGconn*` to
 /// `native_conn_t*` (opaque pool handle). The symbol name and arity
 /// stay the same to minimise churn on the Dart binding.

@@ -781,6 +781,12 @@ final class MarshalledParams {
 @internal
 MarshalledParams marshalParams(List<Param> params) {
   final n = params.length;
+  // The protocol counts parameters in 16 bits. libpq refuses more only when
+  // sending, where the failure costs the session.
+  if (n > 65535) {
+    throw ArgumentError.value(n, 'params.length',
+        'PostgreSQL accepts at most 65535 parameters per statement');
+  }
   if (n == 0) {
     return MarshalledParams._(
       ffi.nullptr,

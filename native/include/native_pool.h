@@ -58,8 +58,9 @@ typedef struct native_conn native_conn_t;
 
 #define WORKER_PORT_ABORTED   ((int64_t)2)
 /// Dispatch error, wall-clock timeout, or shutdown. `PQcancel` was
-/// issued. **The connection is still usable** — this is the ordinary
-/// failure of one query, not of the link.
+/// issued and returned. **The connection is still usable** — this is the ordinary
+/// failure of one query, not of the link. A statement libpq may have left partly
+/// queued is not this: see `WORKER_PORT_CONN_LOST`.
 
 #define WORKER_PORT_CONN_LOST ((int64_t)3)
 /// ABI MINOR 3 (2026-09-11) — additive. The session is gone: the link to
@@ -67,7 +68,12 @@ typedef struct native_conn native_conn_t;
 /// 2026-11-16) the worker gave the session up with the link still up,
 /// because the statement could not be ended cleanly (the deadline hit
 /// before it was fully sent, the server did not end it within the cancel
-/// grace window, a read failed, or a pipeline could not be queued in full). In both cases the statement's outcome
+/// grace window, a read failed, or a pipeline or a parameterised statement
+/// could not be queued in full). A
+/// session is also given up when its cancel request has not returned after
+/// 5 s, or when the `ROLLBACK` of a failed pipeline does not finish in that
+/// window: if the job had already posted, the next job on the same borrow
+/// posts this code without running. In both cases the statement's outcome
 /// is unknown and any open transaction is gone. Distinguished from
 /// `WORKER_PORT_ABORTED` because the two need different handling: a
 /// timeout leaves the session intact, a lost connection destroys it,
@@ -174,7 +180,9 @@ void pool_release(native_pool_t* pool, native_conn_t* conn);
 /// `timeout_ms` (covers every result, not just the first):
 ///   * `0` → no timeout (block forever on the libpq side).
 ///   * `>0` → after that many ms the worker calls `PQcancel(conn)`
-///            and posts int64=2.
+///            and posts int64=2, or int64=3 when the session could not be
+///            kept (a server that stopped answering adds up to 5 s for the
+///            cancel and 5 s for the reconnect to the timeout).
 int pool_submit_query(
     native_conn_t* conn,
     const char* sql,
@@ -257,7 +265,8 @@ int pool_submit_pipeline(
 /// Returns 1 once the statement is handed to the worker, 0 if nothing was
 /// queued: invalid argument, slot occupied, the connection is shutting down,
 /// or an allocation failed. The worker calls `PQsendQueryParams` and reports
-/// its failure on `port_id`.
+/// its failure on `port_id`: the session is given up (code 3), because part of
+/// the request may be left in libpq's buffer.
 ///
 /// SECURITY: This is the **recommended** entry point for any SQL where
 /// values come from outside the program. Unlike `pool_submit_query`,
@@ -307,6 +316,10 @@ int pool_submit_query_params(
 ///   * timeout → the worker cancels and keeps draining to the Sync
 ///     marker (bounded grace) so the conn never stays in pipeline mode,
 ///     then posts `WORKER_PORT_ABORTED`.
+///   * a statement or the Sync that libpq fails to queue → no Sync goes
+///     after what is already queued: the session is given up
+///     (`WORKER_PORT_CONN_LOST`). The same holds for the prefixed and
+///     cached submits below whenever they go in a pipeline.
 int pool_submit_query_params_prefixed(
     native_conn_t* conn,
     const char* prefix_sql,
@@ -559,8 +572,11 @@ int pool_submit_multi_read(
 
 /// Sends a libpq `CancelRequest` for any in-flight query on `conn`.
 ///
-/// Fire-and-forget; safe from any thread while the pool is alive (it must
-/// return before `pool_destroy` is called). Idempotent on idle conns.
+/// Safe from any thread while the pool is alive (it must return before
+/// `pool_destroy` is called). Returns when the server has taken the request,
+/// or after 5 s: then the request is left behind, the session is given up
+/// and the job in flight, or else the next one of the borrow, posts int64=3.
+/// Does nothing on a conn with no job.
 ///
 /// Dropped when the conn is reconnecting, or when another `pool_cancel` on
 /// it has not returned yet. A statement submitted to a conn that has to
@@ -574,11 +590,12 @@ void pool_cancel(native_conn_t* conn);
 
 /// Tears the pool down.
 ///
-/// Signals shutdown to every worker, cancels what is in flight, joins all
-/// threads, calls `PQfinish` on every conn, and frees the pool struct. The
-/// join has no deadline of its own: a worker leaves at its next shutdown
-/// check, and a blocking libpq call (a cancel, the ROLLBACK after a failed
-/// pipeline) delays it for as long as the server takes to answer. After this returns, `pool` and every
+/// Signals shutdown to every worker, joins all threads, calls `PQfinish` on
+/// every conn, and frees the pool struct. A worker with a query in flight
+/// sees the signal within 1 s and cancels it, waiting at most 5 s; the
+/// workers do so side by side. The join has no deadline of its own: a
+/// blocking libpq call (a host name lookup on reconnect) delays it for as
+/// long as the call takes. After this returns, `pool` and every
 /// `native_conn_t*` derived from it are dangling.
 ///
 /// No-op on NULL.
