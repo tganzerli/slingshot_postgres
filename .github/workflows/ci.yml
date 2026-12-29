@@ -2,7 +2,12 @@ name: ci
 
 # Builds the native library from source on every push (the pre-built copies in
 # lib/_native/ are produced by build-native and committed before a tag), checks
-# that it loads with a matching ABI, and runs the suite against a live server.
+# that it loads with a matching ABI, and runs the suite against a live server:
+#
+# - linux: the oldest SDK the pubspec accepts and the current stable, each
+#   against PostgreSQL 14, 16 and 18.
+# - macos: Apple silicon, stable SDK, PostgreSQL from Homebrew. Hosted macOS
+#   runners cannot start service containers, so the server runs on the runner.
 
 on:
   push:
@@ -11,11 +16,19 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-and-test:
+  linux:
+    name: linux (SDK ${{ matrix.sdk }}, PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.6.0 is the lower bound of `environment.sdk` in pubspec.yaml.
+        sdk: ["3.6.0", stable]
+        postgres: [14, 16, 18]
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: "123"
           POSTGRES_DB: teste
@@ -25,11 +38,13 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+    env:
+      DART_DB_CONNECTOR_NATIVE_LIB_PATH: ${{ github.workspace }}/native/build/libnative_db.so
     steps:
       - uses: actions/checkout@v4
       - uses: dart-lang/setup-dart@v1
         with:
-          sdk: stable
+          sdk: ${{ matrix.sdk }}
       - name: Install toolchain and libpq
         run: |
           sudo apt-get update
@@ -39,10 +54,47 @@ jobs:
           cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
           cmake --build native/build --parallel
       - run: dart pub get
-      - run: dart format --output=none --set-exit-if-changed .
+      # The formatter changes between SDKs, so only one of them decides.
+      - if: matrix.sdk == 'stable'
+        run: dart format --output=none --set-exit-if-changed .
       - run: dart analyze --fatal-infos
       - name: Load and ABI check
-        run: DART_DB_CONNECTOR_NATIVE_LIB_PATH=$PWD/native/build/libnative_db.so dart run tool/check_native.dart
+        run: dart run tool/check_native.dart
       - name: Tests against a live server
         # --concurrency=1: suites create and drop their own tables in one shared database.
-        run: DART_DB_CONNECTOR_NATIVE_LIB_PATH=$PWD/native/build/libnative_db.so dart test --concurrency=1
+        run: dart test --concurrency=1
+
+  macos:
+    name: macos (SDK stable, PostgreSQL 16)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      DART_DB_CONNECTOR_NATIVE_LIB_PATH: ${{ github.workspace }}/native/build/libnative_db.dylib
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+      - name: Install toolchain, libpq and PostgreSQL
+        run: brew install cmake libpq postgresql@16
+      - name: Start PostgreSQL
+        # Without a valid LC_ALL the server refuses to start on macOS.
+        env:
+          LC_ALL: en_US.UTF-8
+        run: |
+          bin="$(brew --prefix postgresql@16)/bin"
+          echo 123 > "$RUNNER_TEMP/pgpass"
+          "$bin/initdb" -D "$RUNNER_TEMP/pgdata" -U postgres --pwfile="$RUNNER_TEMP/pgpass" \
+            --auth=scram-sha-256 -E UTF8 --locale=en_US.UTF-8
+          "$bin/pg_ctl" -D "$RUNNER_TEMP/pgdata" -l "$RUNNER_TEMP/postgres.log" -w \
+            -o "-c listen_addresses=localhost -c unix_socket_directories=$RUNNER_TEMP" start
+          PGPASSWORD=123 "$bin/createdb" -h localhost -U postgres teste
+      - name: Build the native library
+        run: |
+          cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/build --parallel
+      - run: dart pub get
+      - name: Load and ABI check
+        run: dart run tool/check_native.dart
+      - name: Tests against a live server
+        run: dart test --concurrency=1

@@ -307,13 +307,16 @@ void main() {
       expect(b, 'r');
     });
 
-    test('"char" with the high bit set agrees across formats', () async {
-      // charout renders it as `\ooo` (PostgreSQL 15+); the binary path
-      // must produce the same String from the raw byte. The int4 cast is
-      // signed, so 0xE9 is -23.
+    test('"char" with the high bit set: binary escapes, text follows server',
+        () async {
+      // The binary path renders the raw byte as `\ooo`, which is what charout
+      // does in text mode from PostgreSQL 15 on. Older servers send the byte
+      // itself. The int4 cast is signed, so 0xE9 is -23.
+      final (version, _) =
+          await _bothFormats(pool, "current_setting('server_version_num')");
       final (t, b) = await _bothFormats(pool, "(-23)::int4::\"char\"");
-      expect(t, r'\351');
-      expect(b, t);
+      expect(t, int.parse(version! as String) >= 150000 ? r'\351' : 'é');
+      expect(b, r'\351');
     });
 
     test('pg_class.relname and relkind', () async {

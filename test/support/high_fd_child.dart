@@ -79,14 +79,14 @@ Future<void> main(List<String> args) async {
   exit(0);
 }
 
-/// The listing itself opens a descriptor. It is dropped here by checking what
-/// still exists afterwards: kept, it would hide a connection that reuses the
-/// same number.
+/// Asks for each number below the parent's `ulimit` instead of listing
+/// `/dev/fd`: on a hosted macOS runner the listing fails with EBADF on one of
+/// the process's own descriptors.
 Set<int> _openDescriptors() => {
-      for (final entry in Directory('/dev/fd').listSync(followLinks: false))
-        if (FileSystemEntity.typeSync(entry.path, followLinks: false) !=
+      for (var fd = 0; fd < 8192; fd++)
+        if (FileSystemEntity.typeSync('/dev/fd/$fd', followLinks: false) !=
             FileSystemEntityType.notFound)
-          int.parse(entry.uri.pathSegments.lastWhere((s) => s.isNotEmpty)),
+          fd,
     };
 
 Future<PostgresConnectionPool> _open(PostgresBinding binding, String connInfo,
