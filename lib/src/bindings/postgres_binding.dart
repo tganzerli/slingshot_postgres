@@ -282,6 +282,16 @@ typedef _GetErrorSqlstateNative = ffi.Pointer<Utf8> Function(
 typedef _GetErrorSqlstateDart = ffi.Pointer<Utf8> Function(
     ffi.Pointer<ffi.Void>);
 
+typedef _GetCmdTuplesNative = ffi.Pointer<ffi.Uint8> Function(
+    ffi.Pointer<ffi.Void>);
+typedef _GetCmdTuplesDart = ffi.Pointer<ffi.Uint8> Function(
+    ffi.Pointer<ffi.Void>);
+
+typedef _GetErrorFieldNative = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<ffi.Void>, ffi.Int32);
+typedef _GetErrorFieldDart = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<ffi.Void>, int);
+
 // ── ABI MINOR 2 (2026-07-28): multi-read ──
 //
 // `pool_submit_multi_read` mirrors `pool_submit_pipeline`'s shape (an
@@ -581,6 +591,18 @@ class PostgresBinding {
   final ffi.Pointer<Utf8> Function(ffi.Pointer<ffi.Void> result)?
       getErrorSqlstate;
 
+  /// ABI MINOR 11: one diagnostic field of a result by its libpq `PG_DIAG_*`
+  /// code, or `nullptr` when it has none. Pointer valid until [clearResult];
+  /// DO NOT free. `null` before MINOR 11.
+  final ffi.Pointer<Utf8> Function(ffi.Pointer<ffi.Void> result, int field)?
+      getErrorField;
+
+  /// ABI MINOR 12: the digits of `PQcmdTuples` for a result, empty when the
+  /// command reports no count. Pointer valid until [clearResult]; DO NOT
+  /// free. `null` before MINOR 12.
+  final ffi.Pointer<ffi.Uint8> Function(ffi.Pointer<ffi.Void> result)?
+      getCmdTuples;
+
   /// `pool_take_pipeline_error` in `native_pool.h`: the failed statement of
   /// the last pipeline, owned by the caller. `null` before MINOR 9.
   final ffi.Pointer<ffi.Void> Function(
@@ -694,6 +716,8 @@ class PostgresBinding {
     this.poolSetStatementCacheCapacity,
     this.poolSetNamedPrefixes,
     this.getErrorSqlstate,
+    this.getErrorField,
+    this.getCmdTuples,
     this.poolTakePipelineError,
     this.poolSubmitBatch,
   });
@@ -780,6 +804,17 @@ class PostgresBinding {
       poolTakePipelineError: lib.providesSymbol('pool_take_pipeline_error')
           ? lib.lookupFunction<_PoolTakePipelineErrorNative,
               _PoolTakePipelineErrorDart>('pool_take_pipeline_error')
+          : null,
+      // Looked up only if present, so a MINOR 10 library still loads.
+      getErrorField: lib.providesSymbol('get_error_field')
+          ? lib.lookupFunction<_GetErrorFieldNative, _GetErrorFieldDart>(
+              'get_error_field')
+          : null,
+      // Looked up only if present, so a MINOR 11 library still loads.
+      getCmdTuples: lib.providesSymbol('get_cmd_tuples')
+          ? lib.lookupFunction<_GetCmdTuplesNative, _GetCmdTuplesDart>(
+              'get_cmd_tuples',
+              isLeaf: true)
           : null,
       getErrorSqlstate: lib.providesSymbol('get_error_sqlstate')
           ? lib.lookupFunction<_GetErrorSqlstateNative, _GetErrorSqlstateDart>(

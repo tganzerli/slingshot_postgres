@@ -537,7 +537,7 @@ void main() {
     // with a zone west of UTC, e.g. TZ=America/Sao_Paulo.
     test('at the very edge a naive value decodes or throws FormatException',
         () {
-      for (final decode in <Object Function()>[
+      for (final decode in <Object? Function()>[
         () => decodeByOidBinary(int64(maxMicros), PostgresOid.timestamp),
         () => decodeByOidBinary(int32(maxDays), PostgresOid.date),
         () => decodeByOid(text('275760-09-13 00:00:00'), PostgresOid.timestamp),
@@ -895,7 +895,7 @@ void main() {
   // The input stands in for the zero-copy view over the PGresult: the
   // returned bytes must not alias it, or they die with `release()`.
   group('type without a decoder', () {
-    const unknownOid = 1007; // int4[], no decoder on either path
+    const unknownOid = 600; // point, no decoder on either path
 
     for (final (name, decode) in [
       ('text', decodeByOid),

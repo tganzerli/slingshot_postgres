@@ -407,15 +407,26 @@ void main() {
       }
     }
 
-    test('arrays are not decoded, so an infinite element does not throw',
-        () async {
-      final (t, b) =
-          await _bothFormats(pool, "ARRAY['infinity'::timestamp, 'infinity']");
-      expect(t, isA<Uint8List>());
-      expect(b, isA<Uint8List>());
-      final (td, bd) = await _bothFormats(pool, "ARRAY['-infinity'::date]");
-      expect(td, isA<Uint8List>());
-      expect(bd, isA<Uint8List>());
+    test('an infinite array element throws, as the scalar does', () async {
+      for (final array in [
+        "ARRAY['infinity'::timestamp]",
+        "ARRAY['-infinity'::date]",
+      ]) {
+        for (final binary in [false, true]) {
+          await expectLater(
+              withPostgresConnection(pool, (exec) async {
+                final rs = await exec.execute('SELECT $array AS v',
+                    binaryResult: binary);
+                try {
+                  return rs.row(0)['v'];
+                } finally {
+                  rs.release();
+                }
+              }),
+              throwsFormatException,
+              reason: '$array binary=$binary');
+        }
+      }
     });
   });
 }

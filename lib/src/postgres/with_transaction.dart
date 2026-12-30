@@ -27,6 +27,10 @@ import 'postgres_unit_of_work.dart';
 /// acquired from [pool]. Returns the value produced by [body] after a
 /// successful commit. Rolls back and rethrows on exception.
 ///
+/// [timeout] bounds each statement of the transaction, `COMMIT` included; see
+/// [PostgresUnitOfWork.new]. It is not a budget for the whole transaction, and
+/// does not bound the time [body] spends outside the database.
+///
 /// Example:
 /// ```dart
 /// final users = await withTransaction(pool, (exec) async {
@@ -37,9 +41,10 @@ import 'postgres_unit_of_work.dart';
 /// ```
 Future<T> withTransaction<T>(
   PostgresConnectionPool pool,
-  Future<T> Function(PostgresQueryExecutorContract exec) body,
-) {
-  return withTransactionOn<T>(PostgresUnitOfWork(pool), body);
+  Future<T> Function(PostgresQueryExecutorContract exec) body, {
+  Duration? timeout,
+}) async {
+  return withTransactionOn<T>(PostgresUnitOfWork(pool, timeout: timeout), body);
 }
 
 /// Same lifecycle as [withTransaction] but uses a pre-built [uow].

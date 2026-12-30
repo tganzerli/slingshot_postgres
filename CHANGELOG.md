@@ -4,6 +4,84 @@ Format: [Keep a Changelog](https://keepachangelog.com/). The package follows sem
 (`libnative_db`) carries its own ABI version, `MAJOR.MINOR`, checked at load time: a different MAJOR is fatal, an
 older MINOR than the Dart side expects is a warning.
 
+## 0.3.0
+
+**If you use `statementCacheSize` behind a pooler in transaction mode without prepared statement support, upgrade:**
+up to 0.2.8 a query could return the result of another client's statement, with no error (see "Fixed").
+
+**Upgrading from 0.2.x**
+
+- A `^0.2.x` constraint does not reach this release: change it to `^0.3.0`. With the Orbiter kit, move
+  `orbiter_postgres` to `^0.3.0` too, because its 0.2.0 accepts this driver only up to 0.2.x.
+- **With `slingshot_postgres_assets`, move both packages to 0.3.0.** The fix above is in the native library (ABI
+  2.12). If you build the library yourself, or point `DART_DB_CONNECTOR_NATIVE_LIB_PATH` at one, rebuild it: an older
+  one only raises a warning.
+- Go through the behaviour changes below.
+
+**Behaviour changes:**
+
+- **Breaking:** `PostgresResultSet` has a new member, `affectedRows`, and `PostgresResultRow` has `getDuration`,
+  `getInterval`, `getList`, `getEnum` and `getEnumList`. A class of yours that `implements` either of them (a test
+  fake, a wrapper) must declare them, or `noSuchMethod`, to compile.
+- `time`, `interval` and arrays of the built-in types the package decodes are now decoded. They were raw
+  `Uint8List`, so code that parsed those bytes must use the decoded value instead.
+- `PostgresType` has three new values, `time`, `interval` and `array`: an exhaustive `switch` over it must handle
+  them.
+- A `json` / `jsonb` cell holding the JSON value `null` now reads as `null`, as SQL NULL does; `col IS NULL` in the
+  query tells them apart.
+- An array holding `infinity`, or another date that `DateTime` cannot hold, now throws `FormatException` when read
+  (`toMap()` included), as the scalar does.
+- An `interval` that is `infinity` or `-infinity` (PostgreSQL 17) throws `FormatException` when read, `toMap()`
+  included. So does, in a text result, any `interval` under `IntervalStyle` `postgres_verbose`, and under
+  `sql_standard` one that is zero or has years, months or days.
+- `jsonEncode` rejects a row where it used to write the raw bytes, when the row holds a `time`, `time[]`, `date[]`,
+  `timestamp[]`, `timestamptz[]` or `numeric[]` column, or a `float4[]` / `float8[]` with `NaN` or an
+  infinity.
+
+- `withPipelinedTransaction` with a `timeout`: one under 1 ms used to mean no deadline and now means 1 ms; and a
+  transaction still open after a timeout is put in the failed state by a statement that fails on purpose, which shows
+  in the server log.
+
+### Added
+
+- `PostgresResultSet.affectedRows`: how many rows an `UPDATE`, `DELETE` or `INSERT` affected, also without
+  `RETURNING`. It is `null` when the server reports no count. Native ABI 2.12: `get_cmd_tuples`; with an
+  older library it is `null`, so rebuild it.
+- `withTransaction`, `withPostgresConnection` and `PostgresUnitOfWork` take a `timeout`: a client-side deadline for
+  each statement, which throws `QueryTimeoutException`. Until now only `withPipelinedTransaction` had one. Zero or
+  negative throws `ArgumentError`; there is no default.
+- A statement the server rejects now throws `PostgresQueryFailedException`, a `QueryFailedException` with
+  `sqlState` and `constraintName`. `code` stays `null` and the message is unchanged. `PgBatchQueryFailedException`
+  is one too.
+- `NativePoolStartupException`, thrown by `PostgresConnectionPool.start()`, is exported.
+- Native ABI 2.11: `get_error_field`. With an older library `constraintName` is `null`; rebuild it.
+- Arrays of the built-in types the package decodes become lists typed by element (`List<int?>`, `List<String?>`, …), nested for more
+  dimensions; `getList<T>` reads them.
+- `time` decodes to a `Duration` (`getDuration`) and `interval` to the new `PostgresInterval` (`getInterval`).
+- `getEnum` and `getEnumList` read an `enum` column and an array of one.
+- `PostgresOid` constants for `time`, `interval` and the array types.
+
+### Documentation
+
+- README: what works behind PgBouncer, in session and in transaction mode.
+- A guide to migrate from the `postgres` package (`doc/migrating_from_postgres.md`) and two server examples, with
+  Shelf and with Dart Frog (`example/06_shelf_server.dart`, `example/07_dart_frog_server.dart`). `shelf` and
+  `dart_frog` are new `dev_dependencies` only.
+
+### Fixed
+
+- Behind a pooler in transaction mode without prepared statement support, the statement cache could return the
+  result of another client's statement, with no error: two connections used the same statement name. Names now
+  carry a random token per connection (`_ss<token>_<n>`, `_rp<token>_<generation>_<index>`); in such a setup a
+  cached statement now fails with SQLSTATE `26000` inside a transaction, and is prepared again outside one.
+  Rebuild the native library.
+- Reading a `json` / `jsonb` cell holding the JSON value `null`, in text or binary results, threw a type error
+  (`toMap()` included).
+- With `statementCacheSize` on and a libpq older than 17 (Debian 12, Ubuntu 22.04 and 24.04), the pre-built Linux
+  library killed the process with `undefined symbol: PQsendClosePrepared` the first time a statement left the
+  cache. It now closes the statement with `DEALLOCATE` on those versions. libpq 14 is the oldest one supported; the
+  README now says so.
+
 ## 0.2.8
 
 **With `slingshot_postgres_assets`, upgrade both packages to 0.2.8.** The fixes are in the native library. An app built

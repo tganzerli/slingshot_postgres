@@ -70,4 +70,8 @@ const int kExpectedAbiMajor = 2;
 /// 9 → 10 in 2026-12-15: added `pool_set_named_prefixes`, so the deferred
 /// reset that keeps prepared statements rides as named statements.
 /// Existing symbols unchanged.
-const int kExpectedAbiMinor = 10;
+/// 10 → 11 in 2026-12-29: added `get_error_field`, for the constraint name of
+/// a server error. Existing symbols unchanged.
+/// 11 → 12 in 2026-12-29: added `get_cmd_tuples`, for the affected row count of
+/// a result. Existing symbols unchanged.
+const int kExpectedAbiMinor = 12;

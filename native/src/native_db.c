@@ -69,6 +69,11 @@ unsigned int get_field_type(PGresult *result, int col) {
     return (unsigned int)PQftype(result, col);
 }
 
+const char *get_cmd_tuples(PGresult *result) {
+    if (result == NULL) return NULL;
+    return PQcmdTuples(result);
+}
+
 /* ─────── Result status / error (ABI MINOR 2, 2026-07-28) ─────── */
 
 int get_result_status(PGresult *result) {
@@ -82,6 +87,11 @@ const char *get_error_message(PGresult *result) {
 const char *get_error_sqlstate(PGresult *result) {
     if (result == NULL) return NULL;
     return PQresultErrorField(result, PG_DIAG_SQLSTATE);
+}
+
+const char *get_error_field(PGresult *result, int field) {
+    if (result == NULL) return NULL;
+    return PQresultErrorField(result, field);
 }
 
 /* ─────── Memory hygiene (ABI MAJOR 1.5+; invariant in MAJOR 2) ─────── */

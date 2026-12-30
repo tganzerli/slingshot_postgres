@@ -209,8 +209,8 @@ void main() {
     // still read the old bytes and pass by luck. The deterministic guard
     // is the unit test in binary_decoder_test.dart.
     test('a type without a decoder keeps its own bytes past release', () async {
-      final r =
-          await _runQuery("SELECT '{1,2}'::int4[] AS a, '10.0.0.1'::inet AS b");
+      final r = await _runQuery(
+          "SELECT '12:00:00+01'::timetz AS a, '10.0.0.1'::inet AS b");
       if (r == null) {
         markTestSkipped('Postgres not reachable');
         return;
@@ -220,7 +220,7 @@ void main() {
       final row = rs.row(0);
       final a = row['a'] as Uint8List;
       final b = row['b'] as Uint8List;
-      expect(String.fromCharCodes(a), '{1,2}');
+      expect(String.fromCharCodes(a), '12:00:00+01');
       expect(String.fromCharCodes(b), '10.0.0.1');
       rs.release();
 
@@ -232,8 +232,8 @@ void main() {
         r.binding.clearResult(extra);
       }
       final port = ReceivePort();
-      final sqlPtr =
-          "SELECT '{9,8}'::int4[] AS a, '99.9.9.9'::inet AS b".toNativeUtf8();
+      final sqlPtr = "SELECT '09:00:00+08'::timetz AS a, '99.9.9.9'::inet AS b"
+          .toNativeUtf8();
       expect(
           r.binding
               .poolSubmitQuery(r.conn.ptr, sqlPtr, port.sendPort.nativePort, 0),
@@ -243,9 +243,10 @@ void main() {
       port.close();
       final second = PostgresResultSet.fromResult(
           r.binding, r.binding.pollResult(r.conn.ptr));
-      expect(String.fromCharCodes(second.row(0)['a'] as Uint8List), '{9,8}');
+      expect(
+          String.fromCharCodes(second.row(0)['a'] as Uint8List), '09:00:00+08');
 
-      expect(String.fromCharCodes(a), '{1,2}');
+      expect(String.fromCharCodes(a), '12:00:00+01');
       expect(String.fromCharCodes(b), '10.0.0.1');
 
       second.release();

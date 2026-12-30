@@ -386,11 +386,11 @@ void pool_set_statement_cache_capacity(native_pool_t* pool, int32_t capacity);
 /// (byte-equal text) of `pool_submit_query_params_prefixed_n`,
 /// `pool_submit_query_cached` or `pool_submit_batch`.
 ///
-/// The worker prepares text `i` as `_rp<generation>_<i>` the first time it
+/// The worker prepares text `i` as `_rp<token>_<generation>_<i>` the first time it
 /// sends it on a session (`Parse` in the same pipeline, its result consumed
 /// by the worker), then sends only `Bind`/`Execute`. The caller still sees
 /// one result per prefix. The worker forgets what it prepared when the
-/// session is reset, and when a named prefix fails; in that case the next
+/// session is reset, and when a named prefix fails; in both cases the next
 /// preparation uses a new generation, so it never collides with a name that
 /// may still exist on the server. A caller that deallocates the session's
 /// statements (`DEALLOCATE ALL`, `DISCARD ALL`) gets that prefix's error
@@ -416,7 +416,7 @@ int32_t pool_set_named_prefixes(native_pool_t* pool,
 /// The worker keys the cache by `sql` plus `param_types` (a statement
 /// fixes its parameter types when prepared):
 ///   * hit  — `PQsendQueryPrepared` with the cached name;
-///   * miss — `PQsendPrepare` with a fresh name `_ss<n>` and then
+///   * miss — `PQsendPrepare` with a fresh name `_ss<token>_<n>` and then
 ///            `PQsendQueryPrepared`;
 /// both in a libpq pipeline after the prefixes, under one Sync: no extra
 /// round-trip, and a timeout cancels and drains to the Sync as in
@@ -424,7 +424,7 @@ int32_t pool_set_named_prefixes(native_pool_t* pool,
 /// server confirmed the Prepare.
 /// Statements evicted from a full cache (least recently used first) are
 /// closed on the server at the start of a later job: `PQsendClosePrepared`
-/// when the library was built against libpq >= 17; else `DEALLOCATE`, in
+/// when built against libpq >= 17 and running with one; else `DEALLOCATE`, in
 /// the same pipeline on an idle connection, or in a round-trip of its own
 /// under a savepoint inside the caller's transaction. Nothing is closed
 /// while the transaction is aborted; that waits for a later job.

@@ -15,7 +15,6 @@ import 'dart:io' show Platform;
 import 'package:slingshot_postgres/slingshot_postgres.dart';
 import 'package:slingshot_postgres/src/bindings/postgres_binding.dart';
 import 'package:slingshot_postgres/src/native/postgres_lib_loader.dart';
-import 'package:slingshot_postgres/src/native/postgres_native_pool.dart';
 import 'package:slingshot_postgres/src/postgres/postgres_query_executor.dart';
 import 'package:slingshot_postgres/src/postgres/session_reset.dart';
 import 'package:test/test.dart';
@@ -510,18 +509,44 @@ void main() {
     });
   });
 
+  // Behind a pooler without prepared statement support, a name shared by two
+  // connections would run one client's statement for another.
+  test('two connections never use the same statement name', () async {
+    final first = await open();
+    final second = await open();
+    if (first == null || second == null) return;
+    const sql = r'SELECT $1::text AS v /*k188-name*/';
+    Future<String?> nameIn(PostgresConnectionPool pool) =>
+        withPostgresConnection(pool, (exec) async {
+          await one(exec, sql, [Param.text('ok')]);
+          return one(
+              exec,
+              'SELECT name AS v FROM pg_prepared_statements '
+              "WHERE statement LIKE '%k188-name%'");
+        });
+    expect(await nameIn(first), isNot(await nameIn(second)));
+  });
+
   test('a name taken by the caller is skipped', () async {
     final pool = await open();
     if (pool == null) return;
     await withPostgresConnection(pool, (exec) async {
-      // The first name a fresh connection's cache hands out is _ss0.
-      (await exec.execute('PREPARE _ss0 AS SELECT 1')).release();
+      // Names are numbered in order under a per-connection token: learn it
+      // from a first statement, then take the next name.
+      await one(exec, r'SELECT $1::text AS v /*k95-first*/', [Param.text('a')]);
+      final first = (await one(
+          exec,
+          'SELECT name AS v FROM pg_prepared_statements '
+          "WHERE statement LIKE '%k95-first%'"))!;
+      expect(first, matches(r'^_ss[0-9a-f]{16}_0$'));
+      final taken = '${first.substring(0, first.length - 1)}1';
+      (await exec.execute('PREPARE $taken AS SELECT 1')).release();
       expect(
           await one(
               exec, r'SELECT $1::text AS v /*k95-name*/', [Param.text('ok')]),
           'ok');
       expect((await prepared(exec, 'k95-name')).$1, 1);
-      (await exec.execute('DEALLOCATE _ss0')).release();
+      (await exec.execute('DEALLOCATE $taken')).release();
     });
   });
 

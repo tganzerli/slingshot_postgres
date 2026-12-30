@@ -3,9 +3,12 @@
 
 #include "stmt_cache.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #define PENDING_MIN_CAP 16
 
@@ -98,8 +101,28 @@ static void pending_resize(stmt_cache_t* c, int32_t new_cap) {
     c->n_pending = keep;
 }
 
+// 64 bits no other connection will draw: from the system, or, where
+// /dev/urandom cannot be read, from the clock, the process and the address.
+static uint64_t random_token(const void* salt) {
+    uint64_t t = 0;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t got = read(fd, &t, sizeof(t));
+        close(fd);
+        if (got == (ssize_t)sizeof(t)) return t;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    t = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+    t ^= (uint64_t)getpid() << 32;
+    t ^= (uint64_t)(uintptr_t)salt;
+    t *= 0x9E3779B97F4A7C15u;  // spread the low bits over the word
+    return t ^ (t >> 29);
+}
+
 void stmt_cache_init(stmt_cache_t* c) {
     memset(c, 0, sizeof(*c));
+    c->token = random_token(c);
 }
 
 static void drop_entries(stmt_cache_t* c, int queue_names) {
@@ -122,8 +145,10 @@ void stmt_cache_free(stmt_cache_t* c) {
     free(c->buckets);
     free(c->pending);
     uint64_t next_id = c->next_id;
-    stmt_cache_init(c);
+    uint64_t token = c->token;
+    memset(c, 0, sizeof(*c));
     c->next_id = next_id;
+    c->token = token;
 }
 
 void stmt_cache_clear(stmt_cache_t* c) {
@@ -197,7 +222,8 @@ stmt_entry_t* stmt_cache_lookup(stmt_cache_t* c, const char* sql,
 }
 
 void stmt_cache_next_name(stmt_cache_t* c, char out[STMT_NAME_LEN]) {
-    snprintf(out, STMT_NAME_LEN, "_ss%llu",
+    snprintf(out, STMT_NAME_LEN, "_ss%016llx_%llu",
+             (unsigned long long)c->token,
              (unsigned long long)c->next_id++);
 }
 

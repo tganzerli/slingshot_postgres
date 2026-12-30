@@ -77,7 +77,11 @@
 //       named prepared statements, prepared once per session; built for the
 //       deferred reset that keeps prepared statements. 2026-12-15. Existing
 //       symbols unchanged.
-#define NATIVE_DB_ABI_VERSION_MINOR 10
+//   11 → `get_error_field` added: one diagnostic field of an error result,
+//       used for the constraint name. 2026-12-29. Existing symbols unchanged.
+//   12 → `get_cmd_tuples` added: the row count of a command (`PQcmdTuples`).
+//       2026-12-29. Existing symbols unchanged.
+#define NATIVE_DB_ABI_VERSION_MINOR 12
 
 #ifdef __cplusplus
 extern "C" {
@@ -150,6 +154,13 @@ int get_raw_length(PGresult* result, int row, int col);
 /// decode values. Stable across Postgres versions for built-in types.
 unsigned int get_field_type(PGresult* result, int col);
 
+/// ABI MINOR 12 — how many rows the command affected or returned, as decimal
+/// digits (`PQcmdTuples`): `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `SELECT`,
+/// `CREATE TABLE AS`, `MOVE`, `FETCH` and `COPY`. An empty string for any
+/// other command, NULL when `result` is NULL. The pointer lives as long as
+/// `result`.
+const char* get_cmd_tuples(PGresult* result);
+
 /* ─────── Result status / error (ABI MINOR 2, 2026-07-28) ─────── */
 
 /// Raw `PQresultStatus` of a PGresult, cast to int (the libpq
@@ -173,6 +184,13 @@ const char* get_error_message(PGresult* result);
 /// result carries none (success, client-side error) or `result` is NULL.
 /// The pointer lives as long as `result`.
 const char* get_error_sqlstate(PGresult* result);
+
+/// ABI MINOR 11 — one diagnostic field of `result`
+/// (`PQresultErrorField(result, field)`), where `field` is a libpq
+/// `PG_DIAG_*` code such as `PG_DIAG_CONSTRAINT_NAME`. NULL when the result
+/// does not carry that field or `result` is NULL. The pointer lives as long
+/// as `result`.
+const char* get_error_field(PGresult* result, int field);
 
 /* ─────── Memory hygiene — added in ABI MINOR 5 of MAJOR 1; invariant in MAJOR 2 ─────── */
 

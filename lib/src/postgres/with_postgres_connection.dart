@@ -25,17 +25,27 @@ library;
 
 import '../pool/postgres_connection_pool.dart';
 import 'postgres_query_executor.dart';
+import 'query_deadline.dart';
 
 /// Runs [body] over a connection acquired from [pool], with no transaction,
 /// and always releases the connection. Returns [body]'s value.
+///
+/// [timeout] bounds each statement [body] sends, and works as in
+/// `PostgresUnitOfWork`. Each statement commits on its own here, so one that
+/// timed out may or may not have been applied. Must be positive; `null` waits
+/// as long as the server takes.
 Future<T> withPostgresConnection<T>(
   PostgresConnectionPool pool,
-  Future<T> Function(PostgresQueryExecutorContract exec) body,
-) async {
+  Future<T> Function(PostgresQueryExecutorContract exec) body, {
+  Duration? timeout,
+}) async {
+  checkQueryTimeout(timeout);
   final leased = await pool.acquire();
   try {
     return await body(PostgresQueryExecutor(pool.binding, leased.raw,
-        lease: leased, statementCache: pool.statementCacheEnabled));
+        lease: leased,
+        timeout: timeout,
+        statementCache: pool.statementCacheEnabled));
   } finally {
     await leased.release();
   }

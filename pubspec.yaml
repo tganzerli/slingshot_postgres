@@ -3,7 +3,7 @@ description: >
   PostgreSQL driver for Dart backends over libpq and dart:ffi: a native
   thread-per-connection pool, async I/O that never blocks an isolate,
   zero-copy result reads.
-version: 0.2.8
+version: 0.3.0
 
 repository: https://github.com/tganzerli/slingshot_postgres
 topics:
@@ -31,5 +31,7 @@ dev_dependencies:
       ref: v1.0.3
       path: conformance
   coverage: ^1.15.0
+  dart_frog: ^1.2.0
   lints: ^4.0.0
+  shelf: ^1.4.0
   test: ^1.25.0

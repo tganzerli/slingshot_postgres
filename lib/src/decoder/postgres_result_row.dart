@@ -10,11 +10,14 @@
 /// Dart objects and outlive the release.
 library;
 
+import 'dart:convert' show utf8;
 import 'dart:ffi' as ffi;
 import 'dart:typed_data';
 
 import '../bindings/postgres_binding.dart';
+import 'postgres_array.dart';
 import 'postgres_decode_plan.dart';
+import 'postgres_interval.dart';
 import 'postgres_numeric.dart';
 import 'postgres_sparse_vector.dart';
 import 'postgres_type.dart';
@@ -58,6 +61,18 @@ class PostgresResultSet {
   /// Number of columns in the result.
   final int colCount;
 
+  /// How many rows the statement affected or returned, as the server counts
+  /// them. `UPDATE` and `DELETE` report it with or without `RETURNING`
+  /// ([rowCount] is 0 without it); for `SELECT` it is the number of rows.
+  ///
+  /// `null` when there is no count: `BEGIN`, `COMMIT`, `SET`, `SHOW`, DDL that
+  /// does not fill a table from a query,
+  /// [PostgresResultSet.empty], or a native library older than ABI 2.12.
+  /// Stays readable after [release], like [rowCount].
+  ///
+  /// A string with several statements gives the count of the first one.
+  final int? affectedRows;
+
   /// Cached decode layout for this result shape: column names,
   /// name→index map, and per-column decoders. Shared by reference across
   /// every [PostgresResultSet] of the same shape (see
@@ -92,6 +107,7 @@ class PostgresResultSet {
     this._result,
     this.rowCount,
     this.colCount,
+    this.affectedRows,
     this._plan,
     this.binary,
   ) {
@@ -107,7 +123,7 @@ class PostgresResultSet {
   /// null `PGresult*`) and the caller still expects a `PostgresResultSet`
   /// shape — e.g. `BEGIN`/`COMMIT`-style commands, or test fakes.
   factory PostgresResultSet.empty() =>
-      PostgresResultSet._(null, null, 0, 0, DecodePlan.empty, false);
+      PostgresResultSet._(null, null, 0, 0, null, DecodePlan.empty, false);
 
   /// Reads metadata (count, names, OIDs) from a freshly returned
   /// `PGresult*`. Cheap — no row data is touched.
@@ -134,9 +150,25 @@ class PostgresResultSet {
       result,
       binding.getRowCount(result),
       cols,
+      _readCount(binding, result),
       plan,
       binary,
     );
+  }
+
+  /// The digits of `PQcmdTuples`, read without allocating.
+  static int? _readCount(
+      PostgresBinding binding, ffi.Pointer<ffi.Void> result) {
+    final read = binding.getCmdTuples;
+    if (read == null) return null;
+    var digit = read(result);
+    if (digit == ffi.nullptr || digit.value == 0) return null;
+    var count = 0;
+    while (digit.value != 0) {
+      count = count * 10 + digit.value - 0x30;
+      digit = digit + 1;
+    }
+    return count;
   }
 
   /// Frees the underlying `PGresult` immediately and detaches the
@@ -145,7 +177,7 @@ class PostgresResultSet {
   /// [row] or [rows], throws a [StateError]; a `rows` iterable taken before
   /// the release throws on the first cell read. Values already read stay
   /// valid, since every decoded value is an owned Dart object. Metadata
-  /// ([columnNames], [rowCount], [typeOf]) stays readable. If not called
+  /// ([columnNames], [rowCount], [affectedRows], [typeOf]) stays readable. If not called
   /// explicitly, the finalizer cleans up when the object is
   /// garbage-collected.
   void release() {
@@ -204,7 +236,8 @@ class PostgresResultSet {
 ///
 /// Access columns by integer index or by name via `row[col]`. Typed
 /// helpers ([getInt], [getString], [getDateTime], etc.) cast the value
-/// to a Dart type; SQL NULL surfaces as `null`. For exotic OIDs not
+/// to a Dart type; SQL NULL surfaces as `null`, and so does a `json` /
+/// `jsonb` cell holding the JSON value `null`. For exotic OIDs not
 /// mapped in [PostgresType], `row[col]` returns the raw bytes as an owned
 /// `Uint8List` copy.
 ///
@@ -225,7 +258,8 @@ class PostgresResultRow {
   int get index => _index;
 
   /// Decoded value for column [key] (by `int` index or `String` name).
-  /// Returns `null` when the underlying cell is SQL NULL. Throws a
+  /// Returns `null` when the underlying cell is SQL NULL, or is a `json` /
+  /// `jsonb` cell holding the JSON value `null`. Throws a
   /// [StateError] once the parent set has been released.
   Object? operator [](Object key) {
     if (_set._released) PostgresResultSet._throwReleased();
@@ -266,11 +300,73 @@ class PostgresResultRow {
 
   String? getString(Object key) => this[key] as String?;
   DateTime? getDateTime(Object key) => this[key] as DateTime?;
+
+  /// Decoded value of a `json` / `jsonb` column.
+  ///
+  /// `null` is both SQL NULL and the JSON value `null`. To tell them apart,
+  /// ask the server: `col IS NULL` is true only for SQL NULL.
   Object? getJson(Object key) => this[key];
 
-  /// Returns the cell value, or `null` on SQL NULL. `bytea` and types
-  /// without a decoder are an owned `Uint8List` copy, valid after the
-  /// result set is released. Other types return their decoded value.
+  /// Cell of a `time` column, as the time since midnight.
+  Duration? getDuration(Object key) => this[key] as Duration?;
+
+  PostgresInterval? getInterval(Object key) => this[key] as PostgresInterval?;
+
+  /// Cell of a one-dimensional array of a built-in type, such as the result
+  /// of `array_agg`: `getList<int>('ids')`. Elements are nullable, as SQL
+  /// arrays are. A `json[]` element keeps its decoded JSON type.
+  ///
+  /// For an array of an `enum`, use [getEnumList]. Throws [ArgumentError]
+  /// when the column is not an array that decodes to a list.
+  List<T?>? getList<T extends Object>(Object key) {
+    final value = this[key];
+    final oid = _set.columnOids[_set._resolve(key)];
+    if (arrayElementOid(oid) == null) {
+      // `bytea` and undecoded types are a `Uint8List`, itself a list of int.
+      throw ArgumentError.value(
+          key, 'key', 'column of type OID $oid is not a decoded array');
+    }
+    return (value as List<Object?>?)?.cast<T?>();
+  }
+
+  /// Label of an `enum` column; `null` on SQL NULL.
+  ///
+  /// An `enum` has an OID of its own in each database, so `row[col]` and
+  /// [toMap] return the label's bytes and this accessor is how the caller
+  /// says what the column holds. Do not use it on other types: the bytes are
+  /// read as UTF-8 text. Throws [ArgumentError] for a built-in column type.
+  String? getEnum(Object key) {
+    final bytes = _extensionBytes(key, 'an enum');
+    return bytes == null ? null : utf8.decode(bytes);
+  }
+
+  /// Labels of a one-dimensional array of an `enum`, such as
+  /// `array_agg(status)`. Same contract as [getEnum]: use it on such a
+  /// column only. Some other values are refused with [FormatException], but
+  /// the type cannot be checked, and another one may come back as
+  /// meaningless text.
+  List<String?>? getEnumList(Object key) {
+    final bytes = _extensionBytes(key, 'an enum array');
+    if (bytes == null) return null;
+    if (_set.binary && binaryArrayElementOid(bytes) < _firstNormalOid) {
+      throw const FormatException('not a binary enum array value');
+    }
+    List<Object?> level(List<Object?> items, {required bool innermost}) {
+      if (!innermost) {
+        throw const FormatException('enum array has more than one dimension');
+      }
+      return List<String?>.from(items);
+    }
+
+    final list = _set.binary
+        ? readBinaryArray(bytes, utf8.decode, level)
+        : readTextArray(bytes, utf8.decode, level);
+    return list as List<String?>;
+  }
+
+  /// Returns the cell value, or `null` on SQL NULL or a JSON `null`. `bytea`
+  /// and types without a decoder are an owned `Uint8List` copy, valid after
+  /// the result set is released. Other types return their decoded value.
   Object? getBytes(Object key) => this[key];
 
   /// Cell of a pgvector `vector` column; `null` on SQL NULL.

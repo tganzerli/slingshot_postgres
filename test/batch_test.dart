@@ -14,7 +14,6 @@ import 'dart:io' show Platform;
 import 'package:slingshot_postgres/slingshot_postgres.dart';
 import 'package:slingshot_postgres/src/bindings/postgres_binding.dart';
 import 'package:slingshot_postgres/src/native/postgres_lib_loader.dart';
-import 'package:slingshot_postgres/src/native/postgres_native_pool.dart';
 import 'package:slingshot_postgres/src/postgres/postgres_query_executor.dart';
 import 'package:slingshot_postgres/src/postgres/session_reset.dart';
 import 'package:test/test.dart';
@@ -461,18 +460,27 @@ void main() {
     final pool = await open(cache: 8);
     if (pool == null) return;
     await withPostgresConnection(pool, (exec) async {
-      // A fresh connection's cache hands out _ss0, _ss1, _ss2 to these.
-      (await exec.execute('PREPARE _ss1 AS SELECT 1')).release();
+      // Names are numbered in order under a per-connection token: learn it
+      // from a first statement; the batch gets the three that follow.
+      (await exec.execute(r'SELECT $1::text AS v /*k99-seed*/',
+              params: [Param.text('s')]))
+          .release();
+      final seed = await nameOf(exec, 'k99-seed');
+      final prefix = seed.substring(0, seed.lastIndexOf('_') + 1);
+      final n = int.parse(seed.substring(prefix.length));
+      final taken = '$prefix${n + 2}';
+      (await exec.execute('PREPARE $taken AS SELECT 1')).release();
       expect(cols(await batchOf(exec).executeBatch(mixed.sublist(0, 3))), [
         ['42'],
         ['X'],
         ['1', '2', '3'],
       ]);
-      // The collision did happen: the first statement took _ss0, so the
-      // second asked for _ss1 and was moved to a fresh name on the retry.
-      expect(await nameOf(exec, 'k99-a'), '_ss0');
-      expect(await nameOf(exec, 'k99-b'), isNot('_ss1'));
-      (await exec.execute('DEALLOCATE _ss1')).release();
+      // The collision did happen: the first statement took its name, so the
+      // second asked for the taken one and was moved to a fresh name on the
+      // retry.
+      expect(await nameOf(exec, 'k99-a'), '$prefix${n + 1}');
+      expect(await nameOf(exec, 'k99-b'), isNot(taken));
+      (await exec.execute('DEALLOCATE $taken')).release();
     });
   });
 

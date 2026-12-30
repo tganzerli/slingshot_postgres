@@ -134,9 +134,9 @@ struct native_conn {
 
     // ── Named prefixes (ABI MINOR 10) ──
     // Touched only by the worker. Bit i = registered text i is prepared on
-    // the current session as `_rp<named_gen>_<i>`. Cleared by
-    // `native_pool_worker_reset` and when a named prefix fails; the failure
-    // also bumps `named_gen`, so the next Parse uses fresh names.
+    // the current session as `_rp<stmts.token>_<named_gen>_<i>`. Cleared by
+    // `native_pool_worker_reset` and when a named prefix fails; both also bump
+    // `named_gen`, so the next Parse uses fresh names.
     uint32_t named_ready;
     uint32_t named_gen;
 };

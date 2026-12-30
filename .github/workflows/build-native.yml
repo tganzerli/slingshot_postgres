@@ -63,6 +63,20 @@ jobs:
           cp "native/build/libnative_db.${{ matrix.ext }}" "$DEST/"
           if [ "${{ runner.os }}" = "macOS" ]; then otool -L "$DEST"/*; else ldd "$DEST"/*; fi
 
+      - name: Every symbol exists in an older libpq
+        # The headers here are newer than the libpq of most servers. A call that
+        # libpq lacks passes the load and kills the process when it is made; ldd -r
+        # lists it. A weak reference, which the code tests before use, is not listed.
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD/lib/_native/${{ matrix.platform }}":/lib_native:ro ubuntu:22.04 sh -euc '
+            apt-get update -qq >/dev/null
+            apt-get install -y -qq --no-install-recommends libpq5 >/dev/null
+            dpkg-query -W libpq5
+            out="$(ldd -r /lib_native/libnative_db.so 2>&1)"
+            echo "$out"
+            ! echo "$out" | grep -Eq "undefined symbol|not found"'
+
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: stable

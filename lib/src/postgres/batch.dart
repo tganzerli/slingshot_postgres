@@ -5,6 +5,7 @@ import 'package:slingshot/slingshot.dart' show QueryFailedException;
 
 import '../decoder/postgres_result_row.dart';
 import 'param.dart';
+import 'postgres_query_failed_exception.dart';
 
 /// One statement of [PostgresBatchExecutor.executeBatch]: the SQL with
 /// positional placeholders (`$1`, `$2`, …) and its parameters.
@@ -103,14 +104,14 @@ abstract interface class PostgresCommitWithLeading {
 /// A statement of a batch failed: [index] is its position in the list the
 /// caller sent. Thrown by [PostgresBatchExecutor.executeBatch] and
 /// [PostgresCommitWithLeading.commitWithLeading] when the server rejects a
-/// statement; a [QueryFailedException] like any other, with the position
+/// statement; a [PostgresQueryFailedException] like any other, with the position
 /// added, so code that catches [QueryFailedException] is unaffected. A batch
 /// that could not be sent, or came back short, stays a plain
 /// [QueryFailedException].
-final class PgBatchQueryFailedException extends QueryFailedException {
+final class PgBatchQueryFailedException extends PostgresQueryFailedException {
   /// The failure of the statement at [index] of the batch.
   PgBatchQueryFailedException(this.index, super.sql, super.serverMessage,
-      {super.code});
+      {super.sqlState, super.constraintName, super.code});
 
   /// Position of the failed statement in the batch, from 0.
   final int index;

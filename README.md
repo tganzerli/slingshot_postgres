@@ -49,7 +49,7 @@ dart pub add slingshot_postgres
 ```
 
 The contract package, [`slingshot`](https://pub.dev/packages/slingshot), comes with it. The app needs `libpq` where
-it runs (`apt install libpq5` or `brew install libpq`); see [Native library](#native-library) for AOT and Docker.
+it runs, version 14 or later (`apt install libpq5` or `brew install libpq`); see [Native library](#native-library) for AOT and Docker.
 
 ## Quickstart
 
@@ -83,6 +83,12 @@ Future<void> main() async {
 There is no binding to construct and no library to load by hand: the FFI binding is resolved internally, once
 per isolate.
 
+## Coming from `postgres`, or using Shelf or Dart Frog
+
+[Migrating from `postgres`](doc/migrating_from_postgres.md) maps connections, parameters, types, transactions and
+errors, and lists what has no equivalent yet. `example/06_shelf_server.dart` and `example/07_dart_frog_server.dart`
+are small servers on each framework.
+
 ## The family
 
 | Package | Role |
@@ -98,7 +104,7 @@ MySQL and SQLite drivers exist in the project and are not published yet.
 
 ## Status
 
-Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 10`.
+Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 12`.
 
 ## API in detail
 
@@ -140,10 +146,15 @@ Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 10`.
   `sessionResetQuery: null`). A statement made stale by `DEALLOCATE ALL` or a schema change is prepared again and
   re-run once outside a transaction; inside one, the error surfaces (with its SQLSTATE) and the next use prepares
   afresh.
-- **Timeouts.** A statement that hits its timeout is cancelled and drained, and reported as
-  `QueryTimeoutException`; the connection and its session stay usable. When the session cannot be ended cleanly
-  (the deadline hit before the statement was fully sent, or the server ignored the cancel for 5 s), the connection
-  is reconnected and the statement is reported as `ConnectionLostException`; a statement not fully sent never runs.
+- **Timeouts.** `withTransaction`, `withPostgresConnection`, `PostgresUnitOfWork` and `withPipelinedTransaction`
+  take a `timeout`, a client-side deadline for each statement (`COMMIT` included), off by default. A statement
+  that hits it is cancelled and drained, and reported as `QueryTimeoutException`; the connection and its session
+  stay usable, and an open transaction is aborted, as after any failed statement. When the session cannot be
+  ended cleanly (the deadline hit before the statement was fully sent, or the server ignored the cancel for 5 s),
+  the connection is reconnected and the statement is reported as `ConnectionLostException`; a statement not fully
+  sent never runs. Against a server that stopped answering, that error arrives about 10 s after the deadline. A
+  timeout does not prove that a write was not applied: a `COMMIT`, or a statement outside a transaction, may have
+  finished just before the cancel.
 - **Batches.** `executeBatch` sends several independent statements, each with its own parameters
   (`PgBatchQuery`), in one network round-trip and returns one result set per statement, in order; with the
   statement cache on, every statement goes through it. The first failing statement aborts the rest and is named
@@ -160,12 +171,21 @@ Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 10`.
   through the Extended Query protocol. A typed `NULL` takes its OID from **`PostgresOid`**, the built-in type
   OIDs: `Param.nullValue(PostgresOid.int4)`. One-dimensional arrays go in binary, nulls allowed:
   `Param.boolArray`, `int2Array`, `int4Array`, `int8Array`, `float8Array`, `textArray` and `uuidArray`, for
-  `WHERE id = ANY($1)` with `[Param.uuidArray(ids)]`; an empty list is the empty array. Arrays in results are not
-  decoded (they read as raw bytes).
+  `WHERE id = ANY($1)` with `[Param.uuidArray(ids)]`; an empty list is the empty array. Arrays in results come back as
+  lists (see below).
 - **Results:** `PostgresResultSet` / `PostgresResultRow` read the native result in place; text and binary
   decoders for the common types, including `numeric` as `PostgresNumeric`. Decoding dispatches on
   **`PostgresType`**, a tag per OID; a column whose OID it does not know (an extension type, for instance) maps to
   `PostgresType.unknown` and comes back as the raw `Uint8List`, so the caller can decode it.
+- **Arrays, `time`, `interval` and enums:** an array of a built-in type (`array_agg(id)`, `text[]`, `jsonb[]`, …)
+  is a `List` typed by element, with `null` for SQL NULL and nested lists for more dimensions:
+  `row.getList<int>('ids')`. `time` is a `Duration` since midnight (`getDuration`) and `interval` a
+  `PostgresInterval` of months, days and microseconds (`getInterval`). Text results need `IntervalStyle`
+  `postgres` (the server default) or `iso_8601`. An enum has a type of its own in each database, so name it:
+  `row.getEnum('status')`, `row.getEnumList('statuses')`; `row['status']` stays the label's bytes. `timetz`,
+  composite and range types are not decoded.
+- **`json` and `jsonb`:** decoded with `jsonDecode`. The JSON value `null` reads as `null`, the same as SQL
+  `NULL`; select `col IS NULL` as well when the difference matters.
 - **TLS:** any libpq TLS parameter in the connection string, or **`PostgresConnInfo`** with **`SslMode`** as an
   explicit choice (no default). Tested with `verify-full` and client certificates; a handshake failure reaches
   `NativePoolStartupException` with libpq's reason, and the password is masked in every exception. See
@@ -173,6 +193,17 @@ Experimental (pre-1.0). Native ABI `MAJOR 2 / MINOR 10`.
 
 Not included yet: `LISTEN`/`NOTIFY` delivery, streaming replication, multi-host failover beyond libpq's own
 host list, Windows.
+
+### Affected rows
+
+`rowCount` counts the rows a statement returned; `affectedRows` is the server's count, which an `UPDATE` or
+`DELETE` has without `RETURNING`. It is `null` when there is no count (`BEGIN`, `CREATE TABLE`), so test for `0` explicitly:
+
+```dart
+final rs = await uow.executor.execute("UPDATE log SET v = 'seen' WHERE v = 'kept'");
+if (rs.affectedRows == 0) throw StateError('nothing to update');
+rs.release();
+```
 
 ### Savepoints
 
@@ -221,10 +252,48 @@ are 0-based, as in a Dart list.
 `row[col]` returns a `String` of `0` and `1` for `bit(n)` and `varbit`, in text and binary results. Send them with
 `Param.bit('10101')` or `Param.varbit('10101')`; the server checks the length of a `bit(n)` column.
 
+## Behind PgBouncer
+
+Checked against PgBouncer 1.25 and PostgreSQL 16.
+
+**Session mode** (`pool_mode = session`) behaves like a direct connection. It saves no server connections: the
+native pool keeps its `maxSize` connections open, per isolate, and each holds one server connection.
+
+**Transaction mode** runs transactions (`withTransaction`, `PostgresUnitOfWork`, `withPipelinedTransaction`),
+batches and single statements on any free server connection. Configure it like this:
+
+```dart
+PoolConfig(
+  connInfo: 'host=pgbouncer port=6432 ...',
+  // No session to clean, and the reset would run on whichever server is free.
+  sessionResetQuery: null,
+  // Only with max_prepared_statements above 0 in PgBouncer (1.21 or later).
+  statementCacheSize: 100,
+)
+```
+
+- **Session state does not work**, with any reset setting: `SET`, `set_config(..., false)`, temporary tables,
+  `LISTEN`, session advisory locks and SQL `PREPARE`. Two statements outside a transaction may run on different
+  server connections, and what one borrower sets reaches other clients of the pooler, including other
+  applications. Keep it inside a transaction: `SET LOCAL`, or `set_config(..., true)`.
+- **Without prepared statement support** (`max_prepared_statements = 0`, PgBouncer older than 1.21, or another
+  pooler without it) keep `statementCacheSize: 0`. A cached statement that lands on a server connection that does
+  not have it fails with SQLSTATE `26000` inside a transaction; outside one it is prepared again and re-run. Do
+  not combine `deferSessionReset` with `preservePreparedStatements` either: each borrow that lands on such a
+  connection logs an error on the server and pays for the recovery. Up to 0.2.8, the statement cache in this setup
+  could also return the result of another client's statement.
+- **After a migration** that changes the columns a cached query returns, the query keeps failing with `0A000`
+  (`cached plan must not change result type`), also after the application restarts, until you run `RECONNECT` on
+  the PgBouncer admin console or the server connection is recycled.
+- When PgBouncer cannot reconcile its prepared statements (`DEALLOCATE ALL` typed by hand with the cache on, or a
+  session reset that fails part-way) it closes the client connection: that statement is reported as
+  `ConnectionLostException` and the next borrow works.
+- PgBouncer refuses `options=` in the connection string unless it is listed in `ignore_startup_parameters`.
+
 ## Native library
 
 The package ships the native library pre-built in `lib/_native/<os>-<arch>/` for `linux-x64`, `linux-arm64`
-and `macos-arm64`. It links dynamically against `libpq`, which must be installed where the app
+and `macos-arm64`. It links dynamically against `libpq`, version 14 or later, which must be installed where the app
 runs:
 
 | Platform | Runtime package |

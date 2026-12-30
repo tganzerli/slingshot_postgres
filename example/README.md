@@ -18,6 +18,8 @@ order or jump to the pattern you need.
 | 3 | `03_pipeline_oltp.dart` | Bulk INSERT via `withPipelinedTransaction` — N statements in a single network round-trip. **Experimental:** rows are discarded. |
 | 4 | `04_diagnostics.dart` | Per-transaction timings via `withTransactionInstrumented` + `TxDiagnostics`. Requires `PoolConfig.instrumentationEnabled = true`. **Experimental.** |
 | 5 | `05_tls.dart` | TLS with `verify-full` and a client certificate, built with `PostgresConnInfo` / `SslMode`. Needs a PostgreSQL with TLS; see "Local PostgreSQL with TLS" in the package README. |
+| 6 | `06_shelf_server.dart` | An HTTP server with `shelf`: one pool, reads in autocommit, writes in a transaction. Reads `DATABASE_URL`. |
+| 7 | `07_dart_frog_server.dart` | The same with Dart Frog: the pool injected with `provider`. |
 
 ## Running
 
@@ -29,9 +31,13 @@ dart run example/02_transaction.dart
 dart run example/03_pipeline_oltp.dart
 dart run example/04_diagnostics.dart
 dart run example/05_tls.dart <certs-dir>
+dart run example/06_shelf_server.dart        # listens on :8080, Ctrl+C to stop
+dart run example/07_dart_frog_server.dart    # same port, one at a time
 ```
 
-Each example creates the tables it needs (`produto`, `evento`, `counter`) with `DROP TABLE IF EXISTS` first, so they are idempotent.
+Each example creates the tables it needs (`produto`, `evento`, `counter`) with `DROP TABLE IF EXISTS` first, so they are idempotent. The two servers keep their tables (`shelf_item`, `frog_item`) between runs.
+
+Coming from the `postgres` package? See [the migration guide](../doc/migrating_from_postgres.md).
 
 ## Supporting files
 

@@ -13,6 +13,7 @@ import '../decoder/postgres_result_row.dart';
 import '../pool/postgres_connection_pool.dart';
 import 'batch.dart';
 import 'postgres_query_executor.dart';
+import 'query_deadline.dart';
 import 'savepoint.dart';
 
 /// Postgres-backed [UnitOfWork] over a [PostgresConnectionPool].
@@ -50,10 +51,32 @@ class PostgresUnitOfWork
   final _savepoints = <String>[];
   int _savepointSeq = 0;
 
+  final Duration? _timeout;
+
   /// Builds a unit of work over the given pool. The binding is resolved
   /// internally from the pool — consumers no longer need to pass it
   /// explicitly.
-  PostgresUnitOfWork(this._pool);
+  ///
+  /// [timeout] is a client-side deadline for each statement, `COMMIT` and
+  /// `ROLLBACK` included (for `executeBatch`, `executeMultiRead` and
+  /// `commitWith`, for the whole round-trip). Must be positive; `null`, the
+  /// default, waits as long as the server takes.
+  ///
+  /// A statement that runs out of it is cancelled and throws
+  /// `QueryTimeoutException`; the connection stays usable and the transaction
+  /// is aborted, as after any failed statement, so end it (or wrap the
+  /// statement in `savepoint`): a `COMMIT` sent afterwards commits nothing.
+  /// One exception: a timeout before the transaction opened (in the session
+  /// reset or a `BEGIN` sent on its own) leaves the `BEGIN` pending, and later
+  /// statements run in the new transaction. Roll back after a timeout.
+  /// When the statement could not be fully sent, or the server does not answer
+  /// the cancel within 5 s, the connection is replaced instead and the error is
+  /// `ConnectionLostException`. A `COMMIT` that timed out may or may not have
+  /// been applied. With a native library older than ABI MINOR 6 the client
+  /// cannot tell the state of the transaction: after a timeout, only roll it
+  /// back.
+  PostgresUnitOfWork(this._pool, {Duration? timeout})
+      : _timeout = checkQueryTimeout(timeout);
 
   @override
   bool get isActive => _active;
@@ -87,6 +110,7 @@ class PostgresUnitOfWork
     _leased = leased;
     _executor = PostgresQueryExecutor(_pool.binding, leased.raw,
         lease: leased,
+        timeout: _timeout,
         deferredBegin: true,
         statementCache: _pool.statementCacheEnabled);
     _active = true;
@@ -192,7 +216,7 @@ class PostgresUnitOfWork
     }
     try {
       (await exec.execute('RELEASE SAVEPOINT $name')).release();
-    } on QueryFailedException {
+    } catch (_) {
       await _rollbackToSavepoint(exec, name);
       rethrow;
     }

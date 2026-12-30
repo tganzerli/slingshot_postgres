@@ -14,9 +14,12 @@ import 'dart:convert' show utf8, jsonDecode;
 import 'dart:ffi' as ffi;
 import 'dart:typed_data';
 
+import 'postgres_array.dart';
 import 'postgres_bit.dart';
+import 'postgres_interval.dart';
 import 'postgres_numeric.dart';
 import 'postgres_oids.dart';
+import 'postgres_temporal.dart';
 import 'postgres_text_search.dart';
 import 'postgres_type.dart';
 
@@ -49,18 +52,25 @@ const int _postgresEpochUnixDays = 10957;
 ///   - `String` for OIDs text/varchar/bpchar/name/"char", the text
 ///     search types tsvector/tsquery/regconfig (the server's text form)
 ///     and bit/varbit (`0` and `1`)
-///   - `dynamic` (Map/List/etc) for json/jsonb (via [jsonDecode])
+///   - `dynamic` (Map/List/etc) for json/jsonb (via [jsonDecode]); the
+///     JSON value `null` is `null`
 ///   - `Uint8List` for bytea (decoded from `\x<hex>` text format) and
 ///     for unknown OIDs (the bytes as received, in an owned copy)
 ///   - `DateTime` for timestamp/timestamptz/date. `timestamptz` is UTC
 ///     (`isUtc: true`); `timestamp` and `date` are wall-clock without a
 ///     zone, so they come back naive (`isUtc: false`).
 ///   - `String` for uuid (canonical 8-4-4-4-12, lowercase)
+///   - [Duration] since midnight for time
+///   - [PostgresInterval] for interval (text in the `postgres` or
+///     `iso_8601` `IntervalStyle`; `infinity` throws [FormatException])
+///   - `List` for arrays of the types above (see [arrayElementOid]), typed
+///     by element (`List<int?>`, `List<String?>`, …), nested when the array
+///     has more than one dimension
 ///
 /// Throws [FormatException] for a timestamp, timestamptz or date value that
 /// [DateTime] cannot hold: `infinity` / `-infinity`, or a value beyond its
 /// range (past the year 275760). The same applies to [decodeByOidBinary].
-Object decodeByOid(Uint8List bytes, int oid) {
+Object? decodeByOid(Uint8List bytes, int oid) {
   return switch (oid) {
     PostgresOid.boolean => bytes.isNotEmpty && bytes[0] == 0x74, // 't'
     PostgresOid.int2 ||
@@ -86,9 +96,7 @@ Object decodeByOid(Uint8List bytes, int oid) {
     // byte, which comes back here as a Latin-1 character.
     PostgresOid.char => _asciiString(bytes),
     PostgresOid.bit || PostgresOid.varbit => _asciiString(bytes),
-    PostgresOid.json ||
-    PostgresOid.jsonb =>
-      jsonDecode(utf8.decode(bytes)) as Object,
+    PostgresOid.json || PostgresOid.jsonb => jsonDecode(utf8.decode(bytes)),
     PostgresOid.bytea => _decodeByteaHex(bytes),
     PostgresOid.timestamp =>
       _parseDateTimeText(_asciiString(bytes), 'timestamp'),
@@ -97,11 +105,75 @@ Object decodeByOid(Uint8List bytes, int oid) {
     PostgresOid.date => _parseDateTimeText(_asciiString(bytes), 'date'),
     // Text-mode uuid already arrives canonical and lowercase, pure ASCII.
     PostgresOid.uuid => _asciiString(bytes),
-    // Owned copy: [bytes] is a view into the PGresult and would outlive
-    // `PostgresResultSet.release()` (Dart-C boundary audit, 2026-11-02).
-    _ => Uint8List.fromList(bytes), // unknown OID → raw bytes, owned
+    _ => _decodeOtherText(bytes, oid),
   };
 }
+
+/// `time`, `interval`, arrays and unknown types. Kept out of the switch of
+/// [decodeByOid] so that the types above dispatch as they did before these
+/// were decoded.
+Object _decodeOtherText(Uint8List bytes, int oid) {
+  if (oid == PostgresOid.time) return timeFromText(_asciiString(bytes));
+  if (oid == PostgresOid.interval) {
+    return intervalFromText(_asciiString(bytes));
+  }
+  final elementOid = arrayElementOid(oid);
+  if (elementOid != null) {
+    return readTextArray(
+        bytes,
+        _isJson(elementOid)
+            ? (b) => jsonDecode(utf8.decode(b))
+            : (b) => decodeByOid(b, elementOid),
+        _levelOf(elementOid));
+  }
+  // Owned copy: [bytes] is a view into the PGresult and would outlive
+  // `PostgresResultSet.release()` (Dart-C boundary audit, 2026-11-02).
+  return Uint8List.fromList(bytes); // unknown OID → raw bytes, owned
+}
+
+/// Binary counterpart of [_decodeOtherText].
+Object _decodeOtherBinary(Uint8List bytes, int oid) {
+  if (oid == PostgresOid.time) return timeFromBinary(bytes);
+  if (oid == PostgresOid.interval) return intervalFromBinary(bytes);
+  final elementOid = arrayElementOid(oid);
+  if (elementOid != null) {
+    if (binaryArrayElementOid(bytes) != elementOid) {
+      throw FormatException('array of OID $oid carries elements of OID '
+          '${binaryArrayElementOid(bytes)}');
+    }
+    final jsonSkip = elementOid == PostgresOid.jsonb ? 1 : 0;
+    return readBinaryArray(
+        bytes,
+        _isJson(elementOid)
+            ? (b) => jsonDecode(utf8.decode(Uint8List.sublistView(b, jsonSkip)))
+            : (b) => decodeByOidBinary(b, elementOid),
+        _levelOf(elementOid));
+  }
+  return Uint8List.fromList(bytes); // unknown OID → raw bytes, owned
+}
+
+bool _isJson(int oid) => oid == PostgresOid.json || oid == PostgresOid.jsonb;
+
+/// The innermost level of an array is a list typed by its element, so it
+/// casts as such (`as List<int?>`); outer levels hold those lists.
+ArrayLevel _levelOf(int elementOid) => switch (elementOid) {
+      PostgresOid.boolean => _listOf<bool>,
+      PostgresOid.int2 || PostgresOid.int4 || PostgresOid.int8 => _listOf<int>,
+      PostgresOid.float4 || PostgresOid.float8 => _listOf<double>,
+      PostgresOid.numeric => _listOf<PostgresNumeric>,
+      PostgresOid.bytea => _listOf<Uint8List>,
+      PostgresOid.date ||
+      PostgresOid.timestamp ||
+      PostgresOid.timestamptz =>
+        _listOf<DateTime>,
+      PostgresOid.time => _listOf<Duration>,
+      PostgresOid.interval => _listOf<PostgresInterval>,
+      PostgresOid.json || PostgresOid.jsonb => _listOf<Object>,
+      _ => _listOf<String>,
+    };
+
+List<Object?> _listOf<T>(List<Object?> items, {required bool innermost}) =>
+    innermost ? List<T?>.from(items) : items;
 
 /// Fast path for ASCII-only payloads (numbers, booleans, timestamps in
 /// text mode). Avoids the full UTF-8 decoder.
@@ -332,7 +404,7 @@ PostgresType decodedTypeForOid(int oid) => postgresTypeFromOid(oid);
 ///   - `bit` / `varbit` (OIDs 1560 / 1562): bit count and packed bits,
 ///     expanded to the same `String` of `0` and `1` text mode returns.
 ///   - Unknown OIDs: returned as raw [Uint8List] (an owned copy).
-Object decodeByOidBinary(Uint8List bytes, int oid) {
+Object? decodeByOidBinary(Uint8List bytes, int oid) {
   return switch (oid) {
     PostgresOid.boolean => bytes.isNotEmpty && bytes[0] == 0x01,
     PostgresOid.int2 => ByteData.sublistView(bytes).getInt16(0, Endian.big),
@@ -353,10 +425,10 @@ Object decodeByOidBinary(Uint8List bytes, int oid) {
     // decoder cannot do. Decimal is also valid `regconfig` input.
     PostgresOid.regconfig =>
       ByteData.sublistView(bytes).getUint32(0, Endian.big).toString(),
-    PostgresOid.json => jsonDecode(utf8.decode(bytes)) as Object,
+    PostgresOid.json => jsonDecode(utf8.decode(bytes)),
     PostgresOid.jsonb =>
       // 1-byte version prefix (always 0x01 today) followed by UTF-8 JSON.
-      jsonDecode(utf8.decode(bytes.sublist(1))) as Object,
+      jsonDecode(utf8.decode(bytes.sublist(1))),
     // Owned copy — the zero-copy view becomes a dangling pointer the
     // moment `PostgresResultSet.release()` runs, and callers cannot tell from
     // the API that holding the Uint8List past release is unsafe.
@@ -368,8 +440,7 @@ Object decodeByOidBinary(Uint8List bytes, int oid) {
     PostgresOid.date => _binaryToDate(bytes),
     PostgresOid.uuid => _uuidFromBytes(bytes),
     PostgresOid.numeric => _binaryToNumeric(bytes),
-    // Owned copy, same reason as the text path.
-    _ => Uint8List.fromList(bytes), // unknown OID → raw bytes, owned
+    _ => _decodeOtherBinary(bytes, oid),
   };
 }
 

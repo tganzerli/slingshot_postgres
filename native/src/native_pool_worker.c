@@ -972,7 +972,7 @@ static int64_t execute_multi_read(native_conn_t* conn,
 // ─────────────────────────────────────────────────────────────────
 //
 // A prefix whose text was registered with `pool_set_named_prefixes` goes as
-// Bind/Execute of `_rp<gen>_<i>`, preceded by its Parse when the session
+// Bind/Execute of `_rp<token>_<gen>_<i>`, preceded by its Parse when the session
 // does not have it yet. The Parse's result never reaches the chain, so the
 // caller still sees one result per prefix. What each queued statement of a
 // prefixed job is, in send order:
@@ -1021,7 +1021,9 @@ static int send_prefix(native_conn_t* conn, PGconn* pg, const char* sql,
         return 1;
     }
     char name[STMT_NAME_LEN];
-    snprintf(name, sizeof(name), "_rp%u_%d", (unsigned)conn->named_gen, (int)i);
+    snprintf(name, sizeof(name), "_rp%016llx_%u_%d",
+             (unsigned long long)conn->stmts.token, (unsigned)conn->named_gen,
+             (int)i);
     if (!((conn->named_ready | *queued) & (1u << i))) {
         if (PQsendPrepare(pg, name, sql, 0, NULL) != 1) return 0;
         *queued |= (1u << i);
@@ -1312,12 +1314,20 @@ static int64_t execute_prefixed_params(native_conn_t* conn,
 // K_CHAIN whose `kitem` is the registered index (-1 for an unnamed prefix).
 enum { K_DISCARD = 0, K_CHAIN = 1, K_PREPARE = 2, K_QUERY = 3, K_NPARSE = 4 };
 
-// `PQsendClosePrepared` exists from libpq 17. Defining
-// SLINGSHOT_NO_CLOSE_PREPARED at build time forces the DEALLOCATE fallback
-// on a newer libpq, so tests can cover it on any build host.
+// `PQsendClosePrepared` exists from libpq 17, and the libpq this library runs
+// with may be older than the one it was built against (a pre-built binary).
+// The weak reference is then null, where a strong one would kill the process
+// at the first call, so the choice between Close and the DEALLOCATE fallback
+// is made at run time. Defining SLINGSHOT_NO_CLOSE_PREPARED at build time
+// forces the fallback on a newer libpq, so tests can cover it on any build
+// host.
 #if defined(LIBPQ_HAS_CLOSE_PREPARED) && !defined(SLINGSHOT_NO_CLOSE_PREPARED)
-#define STMT_USE_CLOSE 1
+extern int PQsendClosePrepared(PGconn* conn, const char* stmtName)
+    __attribute__((weak));
+#define STMT_HAS_CLOSE 1
+#define STMT_USE_CLOSE (PQsendClosePrepared != NULL)
 #else
+#define STMT_HAS_CLOSE 0
 #define STMT_USE_CLOSE 0
 #endif
 
@@ -1345,14 +1355,9 @@ static int is_stale_plan(PGresult* r, const char* state) {
 // through `flush_closes_in_transaction` instead.
 static int pending_close_allowed(PGconn* pg) {
     PGTransactionStatusType ts = PQtransactionStatus(pg);
-#if STMT_USE_CLOSE
-    return ts == PQTRANS_IDLE || ts == PQTRANS_INTRANS;
-#else
-    return ts == PQTRANS_IDLE;
-#endif
+    return ts == PQTRANS_IDLE || (STMT_USE_CLOSE && ts == PQTRANS_INTRANS);
 }
 
-#if !STMT_USE_CLOSE
 // Runs `sql` (Simple protocol, may hold several statements) and discards
 // its results, with the worker's discipline: non-blocking, under a
 // deadline of its own of `timeout_ms` (0 = none; each round-trip of a
@@ -1452,16 +1457,14 @@ static int flush_closes_in_transaction(native_conn_t* conn,
     }
     return 1;
 }
-#endif
 
 static int send_close(PGconn* pg, const char* name) {
-#if STMT_USE_CLOSE
-    return PQsendClosePrepared(pg, name);
-#else
+#if STMT_HAS_CLOSE
+    if (STMT_USE_CLOSE) return PQsendClosePrepared(pg, name);
+#endif
     char sql[STMT_NAME_LEN + 16];
     snprintf(sql, sizeof(sql), "DEALLOCATE \"%s\"", name);
     return PQsendQueryParams(pg, sql, 0, NULL, NULL, NULL, NULL, 0);
-#endif
 }
 
 // Drops the last node of the result chain (the query's result before a
@@ -1823,8 +1826,7 @@ static int64_t execute_batch(native_conn_t* conn,
         char* const* pfx = (attempt == 0) ? prefixes : NULL;
         int32_t npfx = (attempt == 0) ? n_prefix : 0;
 
-#if !STMT_USE_CLOSE
-        if (c->n_pending > 0 &&
+        if (!STMT_USE_CLOSE && c->n_pending > 0 &&
             PQtransactionStatus(conn->pg) == PQTRANS_INTRANS) {
             if (!flush_closes_in_transaction(conn, timeout_ms)) {
                 native_pool_free_result_chain(conn);
@@ -1832,7 +1834,6 @@ static int64_t execute_batch(native_conn_t* conn,
                 return WORKER_PORT_ABORTED;
             }
         }
-#endif
         // Names. A key repeated inside the batch reuses the earlier
         // item's name: one Prepare, or one cache entry, per key.
         for (int32_t i = 0; i < n_items; i++) {
@@ -2183,6 +2184,9 @@ int native_pool_worker_reset(native_conn_t* conn) {
     // it — is gone from here on, whether or not the reset succeeds.
     stmt_cache_clear(&conn->stmts);
     conn->named_ready = 0;  // ABI MINOR 10: the named prefixes too
+    // Behind a pooler the server connection, and so the old names, may
+    // outlive this session: prepare under a new generation.
+    conn->named_gen++;
     end_session(conn);
 
     // On failure, either way, the conn stays marked LOST and the next

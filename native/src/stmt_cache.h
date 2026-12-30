@@ -11,8 +11,11 @@
 ///
 /// Key: the SQL text plus the parameter type OIDs, because a prepared
 /// statement fixes the parameter types at Prepare time. Value: the
-/// statement name, `_ss<n>`, where `n` is a per-connection 64-bit counter
-/// that never repeats, not even across reconnects.
+/// statement name, `_ss<token>_<n>`: `token` is 64 random bits drawn once
+/// per connection, `n` a counter that never repeats, not even across
+/// reconnects. The token matters behind a pooler that does not track
+/// prepared statements: there a name outlives the client that chose it, and
+/// a name two clients share would run one's statement for the other.
 ///
 /// Evicted names are not forgotten: they go to a bounded "pending close"
 /// queue that the worker flushes on a later job (Close or DEALLOCATE),
@@ -23,8 +26,9 @@
 
 #include <stdint.h>
 
-/// `_ss` + up to 20 decimal digits + NUL.
-#define STMT_NAME_LEN 24
+/// `_ss` + 16 hex digits + `_` + up to 20 decimal digits + NUL; the reset
+/// names of ABI MINOR 10 (`_rp...`) fit too. Below PostgreSQL's 63.
+#define STMT_NAME_LEN 48
 
 typedef struct stmt_entry {
     uint64_t hash;
@@ -45,13 +49,14 @@ typedef struct stmt_cache {
     int32_t count;
     int32_t capacity;               // 0 = disabled
     uint64_t next_id;               // never reset
+    uint64_t token;                 // never reset
 
     char (*pending)[STMT_NAME_LEN]; // names awaiting Close/DEALLOCATE (FIFO)
     int32_t n_pending;
     int32_t pending_cap;
 } stmt_cache_t;
 
-/// Zero-initialises `c` (capacity 0, nothing allocated).
+/// Zero-initialises `c` (capacity 0, nothing allocated) and draws its token.
 void stmt_cache_init(stmt_cache_t* c);
 
 /// Frees every entry, the buckets and the pending queue.

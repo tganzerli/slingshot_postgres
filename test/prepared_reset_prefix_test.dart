@@ -16,7 +16,6 @@ import 'dart:io' show Platform;
 import 'package:slingshot_postgres/slingshot_postgres.dart';
 import 'package:slingshot_postgres/src/bindings/postgres_binding.dart';
 import 'package:slingshot_postgres/src/native/postgres_lib_loader.dart';
-import 'package:slingshot_postgres/src/native/postgres_native_pool.dart';
 import 'package:slingshot_postgres/src/postgres/session_reset.dart';
 import 'package:test/test.dart';
 
@@ -114,6 +113,22 @@ void main() {
   List<String> split(String? names) =>
       names == null || names.isEmpty ? const [] : names.split(',');
 
+  // `_rp<token>_<generation>_<index>`: the part before the generation.
+  String tokenPrefix(String name) =>
+      name.substring(0, name.indexOf('_', 3) + 1);
+
+  test('two connections never use the same reset statement name', () async {
+    final first = await open();
+    final second = await open();
+    if (first == null || second == null) return;
+    await dirty(first);
+    await dirty(second);
+    final (_, names) = await extendedThenNames(first);
+    final (_, other) = await extendedThenNames(second);
+    expect(split(names), hasLength(7));
+    expect(split(names).toSet().intersection(split(other).toSet()), isEmpty);
+  });
+
   test('the reset rides as seven named statements, prepared once', () async {
     final pool = await open();
     if (pool == null) return;
@@ -121,7 +136,7 @@ void main() {
     final (v1, names1) = await extendedThenNames(pool);
     expect(v1, _clean);
     expect(split(names1), hasLength(7));
-    expect(split(names1), everyElement(startsWith('_rp0_')));
+    expect(split(names1), everyElement(matches(r'^_rp[0-9a-f]{16}_0_[0-6]$')));
 
     await dirty(pool);
     final (v2, names2) = await extendedThenNames(pool);
@@ -174,24 +189,32 @@ void main() {
       () async {
     final pool = await open();
     if (pool == null) return;
-    // The caller takes the name of the second reset statement first.
+    await dirty(pool);
+    final (_, seeded) = await extendedThenNames(pool);
+    final token = tokenPrefix(split(seeded).first);
+    // The caller drops the statements and takes the name the second one gets
+    // in the next generation.
     await withPostgresConnection(pool, (exec) async {
-      (await exec.execute('PREPARE "_rp0_1" AS SELECT 1')).release();
+      (await exec.execute('DEALLOCATE ALL')).release();
+      (await exec.execute('PREPARE "${token}1_1" AS SELECT 1')).release();
       (await exec.execute("SET work_mem = '77MB'")).release();
     });
-    // Parse `_rp0_1` fails (42P05): the prefix fails, the executor
+    // This borrow's named reset is gone (26000): generation 1.
+    final (v0, _) = await extendedThenNames(pool);
+    expect(v0, _clean);
+    await dirty(pool);
+    // Parse of the taken name fails (42P05): the prefix fails, the executor
     // recovers with the standalone reset and re-runs the statement.
     final (v, names) = await extendedThenNames(pool);
     expect(v, _clean);
-    // `_rp0_1` is the caller's own statement; `_rp0_0` is the connector's,
-    // left from the Parse that succeeded before the failure (the old
-    // generation is not closed, see `named_prefix_result`).
-    expect(split(names), containsAll(['_rp0_0', '_rp0_1']));
-    expect(split(names), hasLength(2));
+    // `_1_1` is the caller's own statement; `_1_0` is the connector's, left
+    // from the Parse that succeeded before the failure (the old generation
+    // is not closed, see `named_prefix_result`).
+    expect(split(names), ['${token}1_0', '${token}1_1']);
     await dirty(pool);
     final (v2, again) = await extendedThenNames(pool);
     expect(v2, _clean);
-    expect(split(again).where((n) => n.startsWith('_rp1_')), hasLength(7));
+    expect(split(again).where((n) => n.startsWith('${token}2_')), hasLength(7));
   });
 
   test('the statement cache and the batch carry the named reset too', () async {
@@ -265,7 +288,8 @@ void main() {
     final (v2, again) = await extendedThenNames(pool);
     expect(v2, _clean);
     expect(split(again), hasLength(7));
-    expect(split(again), everyElement(startsWith('_rp1_')));
+    expect(split(again),
+        everyElement(startsWith('${tokenPrefix(split(before).first)}1_')));
   });
 
   test('a terminated backend: the next borrow prepares on the new session',
@@ -290,6 +314,8 @@ void main() {
     final (v, after) = await extendedThenNames(pool);
     expect(v, _clean);
     expect(split(after), hasLength(7));
+    // A new generation: behind a pooler the old names may still exist.
+    expect(split(after).toSet().intersection(split(before).toSet()), isEmpty);
   });
 
   test('a failure inside the named prefix recovers', () async {

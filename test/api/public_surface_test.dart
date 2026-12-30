@@ -38,6 +38,8 @@ void main() {
     expect(QueryFailedException, isA<Type>());
     expect(QueryTimeoutException, isA<Type>());
     expect(TransactionStateError, isA<Type>());
+    expect(PostgresQueryFailedException, isA<Type>());
+    expect(NativePoolStartupException, isA<Type>());
     expect(UnitOfWork, isA<Type>());
 
     // Concrete impls (2)

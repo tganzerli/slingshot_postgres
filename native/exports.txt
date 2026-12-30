@@ -7,7 +7,9 @@ InitDartApiDL
 clear_result
 close_db
 connect_db
+get_cmd_tuples
 get_col_count
+get_error_field
 get_error_message
 get_error_sqlstate
 get_field_name

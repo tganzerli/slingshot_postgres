@@ -14,7 +14,6 @@ import 'package:slingshot_postgres/src/decoder/postgres_bit.dart';
 import 'package:slingshot_postgres/src/decoder/postgres_decoder.dart';
 import 'package:slingshot_postgres/src/decoder/postgres_type.dart';
 import 'package:slingshot_postgres/src/native/postgres_lib_loader.dart';
-import 'package:slingshot_postgres/src/native/postgres_native_pool.dart';
 import 'package:slingshot_postgres/src/postgres/postgres_query_executor.dart';
 import 'package:test/test.dart';
 

@@ -613,8 +613,7 @@ class PostgresConnectionPool {
   // Runs the session reset on a connection that is still checked out, so
   // the worker that owns it executes the command. Failures never escape:
   // a QueryFailedException is first taken as "returned inside a
-  // transaction" (DISCARD ALL refuses to run there; the PG path exposes no
-  // SQLSTATE to tell it apart), so it rolls back and retries once. A lost
+  // transaction" (DISCARD ALL refuses to run there), so it rolls back and retries once. A lost
   // connection is skipped, since the worker's reconnect opens a new session.
   Future<void> _resetSession(ffi.Pointer<ffi.Void> conn) async {
     if (_nativePool == null || _closed) return;

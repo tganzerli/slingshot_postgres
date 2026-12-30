@@ -109,12 +109,20 @@ abstract final class PostgresOid {
   /// Source: `uuid_send` + `UUID_LEN`.
   static const int uuid = 2950;
 
-  // ── One-dimensional array types (`Param.*Array`) ──
+  /// `time` (without time zone). Binary: `int64` microseconds since
+  /// midnight. Decoded as a [Duration] since midnight.
+  static const int time = 1083;
+
+  /// `interval`. Binary: `int64` microseconds, `int32` days, `int32`
+  /// months. Decoded as `PostgresInterval`.
+  static const int interval = 1186;
+
+  // ── Array types ──
   //
   // Binary layout (`array_send`): int32 ndim, int32 has-null flag, int32
   // element OID, then per dimension int32 length and int32 lower bound,
   // then per element int32 byte length (-1 for NULL) and the bytes.
-  // Arrays in results are not decoded: they read as raw bytes.
+  // Arrays of the built-in types below are decoded to lists.
 
   /// `bool[]` (`_bool`).
   static const int boolArray = 1000;
@@ -136,4 +144,46 @@ abstract final class PostgresOid {
 
   /// `uuid[]` (`_uuid`).
   static const int uuidArray = 2951;
+
+  /// `json[]` (`_json`).
+  static const int jsonArray = 199;
+
+  /// `bytea[]` (`_bytea`).
+  static const int byteaArray = 1001;
+
+  /// `"char"[]` (`_char`).
+  static const int charArray = 1002;
+
+  /// `name[]` (`_name`).
+  static const int nameArray = 1003;
+
+  /// `char(n)[]` (`_bpchar`).
+  static const int bpcharArray = 1014;
+
+  /// `varchar[]` (`_varchar`).
+  static const int varcharArray = 1015;
+
+  /// `float4[]` (`_float4`).
+  static const int float4Array = 1021;
+
+  /// `timestamp[]` (`_timestamp`).
+  static const int timestampArray = 1115;
+
+  /// `date[]` (`_date`).
+  static const int dateArray = 1182;
+
+  /// `time[]` (`_time`).
+  static const int timeArray = 1183;
+
+  /// `timestamptz[]` (`_timestamptz`).
+  static const int timestamptzArray = 1185;
+
+  /// `interval[]` (`_interval`).
+  static const int intervalArray = 1187;
+
+  /// `numeric[]` (`_numeric`).
+  static const int numericArray = 1231;
+
+  /// `jsonb[]` (`_jsonb`).
+  static const int jsonbArray = 3807;
 }

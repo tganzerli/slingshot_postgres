@@ -10,11 +10,14 @@
 ///   - Connection pool: [PostgresConnectionPool], [PooledConnection],
 ///     [PoolConfig], [PoolExhaustedException], [PoolAcquireStats].
 ///   - Result decoding: [PostgresResultSet], [PostgresResultRow], [PostgresType],
-///     [PostgresOid].
+///     [PostgresOid],
+///     [PostgresNumeric], [PostgresInterval].
 ///   - Parameter binding (ABI MINOR 1): [Param], [SqlStmt].
 ///   - Domain interfaces + errors: [Repository], [UnitOfWork],
 ///     [QueryFailedException], [QueryTimeoutException],
-///     [ConnectionLostException], [TransactionStateError]. The query shape is per-driver, so the
+///     [ConnectionLostException], [TransactionStateError],
+///     [PostgresQueryFailedException] (SQLSTATE and constraint name),
+///     [NativePoolStartupException]. The query shape is per-driver, so the
 ///     Postgres executor contract ([PostgresQueryExecutorContract]) ships
 ///     with the Postgres vertical, not with the domain.
 ///   - Concrete impls: [PostgresUnitOfWork], [PostgresRepository].
@@ -41,6 +44,7 @@ export 'src/pool/postgres_connection_pool.dart'
 export 'src/decoder/postgres_result_row.dart'
     show PostgresResultRow, PostgresResultSet;
 export 'src/decoder/postgres_numeric.dart' show PostgresNumeric;
+export 'src/decoder/postgres_interval.dart' show PostgresInterval;
 export 'src/decoder/postgres_sparse_vector.dart' show PgSparseVector;
 export 'src/decoder/postgres_type.dart' show PostgresType;
 export 'src/decoder/postgres_oids.dart' show PostgresOid;
@@ -55,6 +59,9 @@ export 'package:slingshot/slingshot.dart'
         UnitOfWork;
 export 'src/postgres/postgres_query_executor.dart'
     show PostgresQueryExecutorContract;
+export 'src/postgres/postgres_query_failed_exception.dart'
+    show PostgresQueryFailedException;
+export 'src/native/postgres_native_pool.dart' show NativePoolStartupException;
 export 'src/postgres/batch.dart'
     show
         PgBatchQuery,

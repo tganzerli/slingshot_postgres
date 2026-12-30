@@ -21,6 +21,7 @@ import '../native/postgres_native_pool.dart' show WorkerPortCode;
 import '../pool/postgres_connection_pool.dart' show PooledConnection;
 import 'batch.dart';
 import 'param.dart';
+import 'postgres_query_failed_exception.dart';
 import 'query_phase_diagnostics.dart';
 import 'session_reset.dart';
 
@@ -59,11 +60,22 @@ abstract interface class PostgresQueryExecutorContract {
   });
 }
 
+/// libpq's `PG_DIAG_CONSTRAINT_NAME` field code.
+const int _pgDiagConstraintName = 0x6e; // 'n'
+
 class PostgresQueryExecutor
     implements PostgresQueryExecutorContract, PostgresBatchExecutor {
   final PostgresBinding _binding;
   final ffi.Pointer<ffi.Void> _conn;
   final Duration? _timeout;
+
+  /// [_timeout] as the native submit takes it: 0 is no deadline, so a
+  /// positive fraction of a millisecond rounds up.
+  int get _timeoutMs {
+    final t = _timeout;
+    if (t == null || t <= Duration.zero) return 0;
+    return (t.inMicroseconds / Duration.microsecondsPerMillisecond).ceil();
+  }
 
   /// Single decision point for every worker port code (ABI MINOR 3).
   ///
@@ -290,20 +302,84 @@ class PostgresQueryExecutor
   Future<void> _standaloneReset() async {
     try {
       (await _executeSimple(_reset.standalone)).release();
+    } on QueryTimeoutException {
+      // Not done: the statement that follows must not run on the previous
+      // borrower's session.
+      await _rollbackOpen();
+      _restorePrefix(reset: true, begin: false);
+      rethrow;
     } on QueryFailedException {
       // Best effort, like the reset on release. The reset that keeps
       // prepared statements runs inside its own BEGIN, so a failure there
       // leaves an aborted transaction behind: end it, or the caller's
       // statement fails with 25P02.
-      final txStatus = _binding.poolConnTransactionStatus?.call(_conn);
-      if (txStatus == PgTransactionStatus.inTransaction ||
-          txStatus == PgTransactionStatus.inError) {
-        try {
-          (await _executeSimple('ROLLBACK')).release();
-        } on QueryFailedException {
-          // Nothing more to do; the slot is the pool's to recycle.
-        }
-      }
+      await _rollbackOpen();
+    }
+  }
+
+  /// Rolls back whatever transaction the connection is in, best effort.
+  Future<void> _rollbackOpen() async {
+    final status = _binding.poolConnTransactionStatus?.call(_conn);
+    if (status != PgTransactionStatus.inTransaction &&
+        status != PgTransactionStatus.inError) {
+      return;
+    }
+    try {
+      (await _executeSimple('ROLLBACK')).release();
+    } on QueryFailedException {
+      // Nothing more to do; the slot is the pool's to recycle.
+    } on QueryTimeoutException {
+      // The release rolls back without a deadline.
+    }
+  }
+
+  /// Leaves a dispatch that ran out of time, on a session that survived it,
+  /// as a failed statement would: an open transaction aborted, and the
+  /// prefixes that did not run still pending.
+  ///
+  /// A deadline can cancel the request during the reset or the `BEGIN`: left
+  /// as taken, the next statement would run in autocommit, or on the previous
+  /// borrower's session. And a cancel that reaches the server ahead of the
+  /// request cancels nothing: the statement runs, inside a transaction that
+  /// would still commit it.
+  Future<void> _settleAborted(int portCode,
+      {bool reset = false, bool begin = false}) async {
+    if (portCode != WorkerPortCode.aborted) return;
+    var status = _binding.poolConnTransactionStatus?.call(_conn);
+    if (status == PgTransactionStatus.inTransaction) {
+      await _abortTransaction();
+      status = PgTransactionStatus.inError;
+    }
+    // What the caller of a BEGIN expects after a failed statement: it stays,
+    // to be rolled back. Were it the reset's own, the release marks the
+    // connection for the reset again. A dispatch without [begin] leaves a
+    // BEGIN still to be sent alone: the failed block is not the caller's.
+    if (begin && status == PgTransactionStatus.inError) {
+      _pendingBegin = false;
+      return;
+    }
+    if (reset) {
+      // There is no telling whether the reset committed. Running it again is
+      // harmless, and nothing of the borrower's is open before it: this was
+      // its first dispatch.
+      await _rollbackOpen();
+      _restorePrefix(reset: true, begin: begin);
+    } else if (begin && status == PgTransactionStatus.idle) {
+      _pendingBegin = true;
+    }
+  }
+
+  /// Puts the open transaction in the failed state, with a statement that the
+  /// server rejects and that says why in its log. Cancelled or not, it fails.
+  Future<void> _abortTransaction() async {
+    try {
+      (await _executeSimple(
+              "SELECT 'slingshot: query timeout, transaction aborted'::int"))
+          .release();
+    } on QueryFailedException {
+      // Expected.
+    } on QueryTimeoutException {
+      // Its own deadline: the session still ran it, or was given up.
     }
   }
 
@@ -316,6 +392,9 @@ class PostgresQueryExecutor
       (await _executeSimple('ROLLBACK')).release();
     } on QueryFailedException {
       // Nothing open after all; the standalone reset still runs.
+    } on QueryTimeoutException {
+      _restorePrefix(reset: true, begin: false);
+      rethrow;
     }
     await _standaloneReset();
   }
@@ -376,14 +455,22 @@ class PostgresQueryExecutor
     return _executeExtended(sql, params, binaryResult);
   }
 
-  Future<PostgresResultSet> _beginThenExtended(
-      String sql, List<Param> params, bool binaryResult) async {
+  /// Sends the deferred `BEGIN` on its own. It stays pending when it fails,
+  /// unless it ran after all and the transaction it opened was aborted.
+  Future<void> _sendBegin() async {
     try {
       (await _executeSimple('BEGIN')).release();
+      _pendingBegin = false;
     } catch (_) {
-      _pendingBegin = true;
+      _pendingBegin = _binding.poolConnTransactionStatus?.call(_conn) !=
+          PgTransactionStatus.inError;
       rethrow;
     }
+  }
+
+  Future<PostgresResultSet> _beginThenExtended(
+      String sql, List<Param> params, bool binaryResult) async {
+    await _sendBegin();
     return _executeExtended(sql, params, binaryResult);
   }
 
@@ -407,7 +494,7 @@ class PostgresQueryExecutor
     final native = malloc<ffi.Pointer<Utf8>>(parts.length);
     final allocated = <ffi.Pointer<Utf8>>[];
     final port = ReceivePort();
-    final timeoutMs = _timeout?.inMilliseconds ?? 0;
+    final timeoutMs = _timeoutMs;
     int portCode;
     var submitted = false;
     try {
@@ -434,11 +521,12 @@ class PostgresQueryExecutor
       malloc.free(native);
       port.close();
     }
+    await _settleAborted(portCode, reset: reset, begin: begin);
     _checkPortCode(
         portCode, sql, 'fused prefix aborted (connection error or shutdown)');
     if (!_consumePrefixResults(reset: reset, begin: begin)) {
-      await _recoverFailedReset();
       _pendingBegin = begin;
+      await _recoverFailedReset();
       return _execute(sql, const [], false);
     }
     // Next result is the first statement's — reuse the head-decode +
@@ -480,10 +568,10 @@ class PostgresQueryExecutor
     if (beginR == ffi.nullptr) return;
     final st = _binding.getResultStatus(beginR);
     if (PgExecStatus.isError(st)) {
-      final msg = _binding.getErrorMessage(beginR).toDartString();
+      final error = _serverError(beginR, 'BEGIN');
       _binding.clearResult(beginR);
       _drainRemaining();
-      throw QueryFailedException('BEGIN', msg.isEmpty ? 'BEGIN failed' : msg);
+      throw error;
     }
     _binding.clearResult(beginR);
   }
@@ -493,7 +581,7 @@ class PostgresQueryExecutor
     final sw = sink == null ? null : (Stopwatch()..start());
     final port = ReceivePort();
     final sqlPtr = sql.toNativeUtf8();
-    final timeoutMs = _timeout?.inMilliseconds ?? 0;
+    final timeoutMs = _timeoutMs;
     int portCode;
     var submitUs = 0, waitUs = 0;
     try {
@@ -515,6 +603,7 @@ class PostgresQueryExecutor
       malloc.free(sqlPtr);
       port.close();
     }
+    await _settleAborted(portCode);
     _checkPortCode(portCode, sql, 'query aborted (dispatch error or shutdown)');
     // `sw` keeps running through _drainResults → elapsed == decode phase.
     final rs = _drainResults(sql, binary: false);
@@ -575,7 +664,7 @@ class PostgresQueryExecutor
     // the finally that releases sqlPtr + port without dereferencing
     // an uninitialised handle.
     MarshalledParams? marshalled;
-    final timeoutMs = _timeout?.inMilliseconds ?? 0;
+    final timeoutMs = _timeoutMs;
     int portCode;
     var submitted = false;
     var submitUs = 0, waitUs = 0;
@@ -674,12 +763,13 @@ class PostgresQueryExecutor
       if (marshalled != null) freeMarshalledParams(marshalled);
       port.close();
     }
+    await _settleAborted(portCode, reset: reset, begin: begin);
     _checkPortCode(portCode, sql,
         'parameterised query aborted (dispatch error or shutdown)');
     if ((reset || begin) &&
         !_consumePrefixResults(reset: reset, begin: begin)) {
-      await _recoverFailedReset();
       _pendingBegin = begin;
+      await _recoverFailedReset();
       return _execute(sql, params, binaryResult);
     }
     final rs =
@@ -730,28 +820,22 @@ class PostgresQueryExecutor
     }
     final status = _binding.getResultStatus(result);
     if (PgExecStatus.isError(status)) {
-      var msg = _binding.getErrorMessage(result).toDartString();
-      if (withSqlstate) {
-        final state = _binding.getErrorSqlstate?.call(result);
-        if (state != null && state != ffi.nullptr) {
-          msg = '${msg.trimRight()} [SQLSTATE ${state.toDartString()}]';
-        }
-      }
+      final error = _serverError(result, sql, withSqlstate: withSqlstate);
       _binding.clearResult(result);
       _drainRemaining();
-      throw QueryFailedException(sql, msg.isEmpty ? 'query failed' : msg);
+      throw error;
     }
     final rs = PostgresResultSet.fromResult(_binding, result, binary: binary);
-    final trailingError = _drainTrailing();
+    final trailingError = _drainTrailing(sql);
     if (trailingError != null) {
       rs.release();
-      throw QueryFailedException(sql, trailingError);
+      throw trailingError;
     }
     return rs;
   }
 
   /// Drains the results after the head, as [_drainRemaining] does, and
-  /// returns the server message of the first error among them, or `null`.
+  /// returns the first error among them, or `null`.
   /// A multi-statement string in the Simple protocol yields one result
   /// per statement run and stops at the first failing one, so an error
   /// past the first statement is the last result — previously cleared
@@ -760,18 +844,38 @@ class PostgresQueryExecutor
   ///
   /// On the simple path the worker keeps only the head and the first
   /// trailing error, so this loop sees at most one result past the head.
-  String? _drainTrailing() {
-    String? error;
+  PostgresQueryFailedException? _drainTrailing(String sql) {
+    PostgresQueryFailedException? error;
     while (true) {
       final r = _binding.pollResult(_conn);
       if (r == ffi.nullptr) break;
       if (error == null && PgExecStatus.isError(_binding.getResultStatus(r))) {
-        final msg = _binding.getErrorMessage(r).toDartString();
-        error = msg.isEmpty ? 'query failed' : msg;
+        error = _serverError(r, sql);
       }
       _binding.clearResult(r);
     }
     return error;
+  }
+
+  /// The exception for the error [result] of [sql]. Everything is copied, so
+  /// the caller may clear [result] right after.
+  ///
+  /// With [withSqlstate] the message ends with ` [SQLSTATE xxxxx]`, which the
+  /// cached, batch and pipeline paths have always appended.
+  PostgresQueryFailedException _serverError(
+      ffi.Pointer<ffi.Void> result, String sql,
+      {bool withSqlstate = false}) {
+    String? read(ffi.Pointer<Utf8>? p) =>
+        p == null || p == ffi.nullptr ? null : p.toDartString();
+    final sqlState = read(_binding.getErrorSqlstate?.call(result));
+    final constraintName =
+        read(_binding.getErrorField?.call(result, _pgDiagConstraintName));
+    var msg = _binding.getErrorMessage(result).toDartString();
+    if (withSqlstate && sqlState != null) {
+      msg = '${msg.trimRight()} [SQLSTATE $sqlState]';
+    }
+    return PostgresQueryFailedException(sql, msg.isEmpty ? 'query failed' : msg,
+        sqlState: sqlState, constraintName: constraintName);
   }
 
   /// Clears every remaining `PGresult` on the conn so it is idle for
@@ -874,8 +978,7 @@ class PostgresQueryExecutor
       // As in executeMultiRead: a deferred BEGIN still opens the
       // transaction the caller will end.
       if (_pendingBegin) {
-        (await _executeSimple('BEGIN')).release();
-        _pendingBegin = false;
+        await _sendBegin();
       }
       return const [];
     }
@@ -894,7 +997,7 @@ class PostgresQueryExecutor
     ffi.Pointer<ffi.Int32> lengths = ffi.nullptr;
     ffi.Pointer<ffi.Int32> formats = ffi.nullptr;
     final port = ReceivePort();
-    final timeoutMs = _timeout?.inMilliseconds ?? 0;
+    final timeoutMs = _timeoutMs;
     int portCode;
     var submitted = false;
     try {
@@ -970,12 +1073,13 @@ class PostgresQueryExecutor
       }
       port.close();
     }
+    await _settleAborted(portCode, reset: reset, begin: begin);
     _checkPortCode(portCode, queries.first.sql,
         'batch aborted (dispatch error or shutdown)');
     if ((reset || begin) &&
         !_consumePrefixResults(reset: reset, begin: begin)) {
-      await _recoverFailedReset();
       _pendingBegin = begin;
+      await _recoverFailedReset();
       return _runBatch(queries, binaryResult);
     }
 
@@ -985,21 +1089,13 @@ class PostgresQueryExecutor
       if (r == ffi.nullptr) break;
       final status = _binding.getResultStatus(r);
       if (PgExecStatus.isError(status)) {
-        var msg = _binding.getErrorMessage(r).toDartString();
-        final state = _binding.getErrorSqlstate?.call(r);
-        if (state != null && state != ffi.nullptr) {
-          msg = '${msg.trimRight()} [SQLSTATE ${state.toDartString()}]';
-        }
+        final error = _serverError(r, queries[i].sql, withSqlstate: true);
         _binding.clearResult(r);
         _drainRemaining();
         for (final rs in out) {
           rs.release();
         }
-        throw _BatchItemFailed(
-            i,
-            QueryFailedException(
-                queries[i].sql, msg.isEmpty ? 'query failed' : msg),
-            StackTrace.current);
+        throw _BatchItemFailed(i, error, StackTrace.current);
       }
       out.add(PostgresResultSet.fromResult(_binding, r, binary: binaryResult));
     }
@@ -1055,8 +1151,7 @@ class PostgresQueryExecutor
       // the transaction so the caller's commit/rollback has a txn to
       // act on. Fall back to a standalone BEGIN.
       if (_pendingBegin) {
-        (await _executeSimple('BEGIN')).release();
-        _pendingBegin = false;
+        await _sendBegin();
       }
       return const [];
     }
@@ -1070,7 +1165,7 @@ class PostgresQueryExecutor
     final native = malloc<ffi.Pointer<Utf8>>(total);
     final allocated = <ffi.Pointer<Utf8>>[];
     final port = ReceivePort();
-    final timeoutMs = _timeout?.inMilliseconds ?? 0;
+    final timeoutMs = _timeoutMs;
     int portCode;
     var submitted = false;
     try {
@@ -1108,14 +1203,15 @@ class PostgresQueryExecutor
       malloc.free(native);
       port.close();
     }
+    await _settleAborted(portCode, reset: reset, begin: fused);
     _checkPortCode(portCode, reads.first,
         'multi-read aborted (connection error or shutdown)');
 
     // Consume the reset and fused BEGIN results before the statement
     // loop so error indexing below still maps 1:1 to `reads`.
     if (!_consumePrefixResults(reset: reset, begin: fused)) {
-      await _recoverFailedReset();
       _pendingBegin = fused;
+      await _recoverFailedReset();
       return _executeMultiRead(reads);
     }
 
@@ -1125,14 +1221,13 @@ class PostgresQueryExecutor
       if (r == ffi.nullptr) break; // chain shorter than N (aborted txn)
       final status = _binding.getResultStatus(r);
       if (PgExecStatus.isError(status)) {
-        final msg = _binding.getErrorMessage(r).toDartString();
+        final error = _serverError(r, reads[i]);
         _binding.clearResult(r);
         _drainRemaining();
         for (final rs in out) {
           rs.release();
         }
-        throw QueryFailedException(
-            reads[i], msg.isEmpty ? 'query failed' : msg);
+        throw error;
       }
       out.add(PostgresResultSet.fromResult(_binding, r, binary: false));
     }
@@ -1187,8 +1282,7 @@ class PostgresQueryExecutor
     // A pending session reset goes standalone for the same reason.
     if (_takeReset()) await _standaloneReset();
     if (_pendingBegin) {
-      (await _executeSimple('BEGIN')).release();
-      _pendingBegin = false;
+      await _sendBegin();
     }
     if (queries.isEmpty) return;
 
@@ -1196,7 +1290,7 @@ class PostgresQueryExecutor
     final native = malloc<ffi.Pointer<Utf8>>(n);
     final allocated = <ffi.Pointer<Utf8>>[];
     final port = ReceivePort();
-    final timeoutMs = _timeout?.inMilliseconds ?? 0;
+    final timeoutMs = _timeoutMs;
     int portCode;
     try {
       for (var i = 0; i < n; i++) {
@@ -1217,6 +1311,7 @@ class PostgresQueryExecutor
       malloc.free(native);
       port.close();
     }
+    await _settleAborted(portCode);
     _checkPortCode(portCode, queries.first,
         'pipeline aborted (dispatch error or shutdown)');
     _throwPipelineError(queries);
@@ -1230,13 +1325,10 @@ class PostgresQueryExecutor
     try {
       final result = take(_conn, index);
       if (result == ffi.nullptr) return;
-      var msg = _binding.getErrorMessage(result).toDartString().trimRight();
-      final state = _binding.getErrorSqlstate?.call(result);
-      if (state != null && state != ffi.nullptr) {
-        msg = '$msg [SQLSTATE ${state.toDartString()}]';
-      }
+      final error =
+          _serverError(result, queries[index.value], withSqlstate: true);
       _binding.clearResult(result);
-      throw QueryFailedException(queries[index.value], msg);
+      throw error;
     } finally {
       calloc.free(index);
     }
@@ -1254,8 +1346,14 @@ final class _BatchItemFailed implements Exception {
 
   /// Throws [error] as a [PgBatchQueryFailedException] carrying [index],
   /// with the original stack trace.
-  Never rethrowIndexed() => Error.throwWithStackTrace(
-      PgBatchQueryFailedException(index, error.sql, error.serverMessage,
-          code: error.code),
-      stackTrace);
+  Never rethrowIndexed() {
+    final e = error;
+    final server = e is PostgresQueryFailedException ? e : null;
+    Error.throwWithStackTrace(
+        PgBatchQueryFailedException(index, e.sql, e.serverMessage,
+            sqlState: server?.sqlState,
+            constraintName: server?.constraintName,
+            code: e.code),
+        stackTrace);
+  }
 }

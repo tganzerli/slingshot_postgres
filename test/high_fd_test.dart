@@ -17,7 +17,6 @@ import 'dart:io';
 
 import 'package:slingshot_postgres/slingshot_postgres.dart';
 import 'package:slingshot_postgres/src/native/postgres_lib_loader.dart';
-import 'package:slingshot_postgres/src/native/postgres_native_pool.dart';
 import 'package:test/test.dart';
 
 final _connInfo = Platform.environment['SLINGSHOT_PG_CONNINFO'] ??
