@@ -7,7 +7,8 @@ older MINOR than the Dart side expects is a warning.
 ## 0.3.0
 
 **If you use `statementCacheSize` behind a pooler in transaction mode without prepared statement support, upgrade:**
-up to 0.2.8 a query could return the result of another client's statement, with no error (see "Fixed").
+up to 0.2.8 a query could return the result of another client's statement, with no error (see "Fixed"). If you cannot
+upgrade yet, set `statementCacheSize: 0`, the default: it avoids this fault and the libpq one, also under "Fixed".
 
 **Upgrading from 0.2.x**
 
